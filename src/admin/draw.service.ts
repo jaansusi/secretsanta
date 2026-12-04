@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/sequelize';
 import { Sequelize } from 'sequelize-typescript';
+import { Transaction } from 'sequelize';
 import * as crypto from 'crypto';
 import { User } from 'src/user/entities/user.entity';
 import { Family } from 'src/family/entities/family.entity';
@@ -485,6 +486,59 @@ export class DrawService {
         const move = new Map<User, User>([[santa, recipient], [recipient, oldRecipient], [recipientsSanta, recipientsRecipient]]);
         const swap = new Map<User, User>([[santa, recipient], [recipientsSanta, oldRecipient]]);
         return [move, swap].filter(allowed);
+    }
+
+    /**
+     * Takes a dropout out of the existing draw, the reverse of insert: their Santa S takes over their recipient R,
+     * so only S changes and the chain stays whole. When S may not give to R (family, last year, or S is R in a
+     * two-person loop), S takes another Santa X's recipient Y and X gives to R instead: two people change and the
+     * chain splits in two. Among those, the one whose X has not opened their mission yet wins, picked at random so
+     * the choice does not give pairs away. Personal links stay. The dropout's own assignment is cleared.
+     *
+     * Runs inside the caller's transaction, since it is part of deleting someone. Returns null when they were not
+     * in the draw; throws when the draw is broken or no re-wiring follows the rules.
+     */
+    public async withdraw(groupId: number, leaverId: number, opened: Set<number>, transaction: Transaction)
+        : Promise<{ changed: User[]; keepsOneChain: boolean } | null> {
+        const users = await this.userRepository.findAll({ where: { groupId }, order: [['id', 'ASC']], transaction, lock: transaction.LOCK.UPDATE });
+        const leaver = users.find(user => user.id === leaverId);
+        if (!leaver?.giftingTo) {
+            return null;
+        }
+        const links = this.currentLinks(users);
+        const santa = users.find(user => links.get(user.id)?.id === leaver.id);
+        const recipient = links.get(leaver.id)!;
+        if (!santa) {
+            throw new BadRequestException('The current draw has problems (see the Draw page). Run it again first.');
+        }
+        const forbidden = this.forbiddenMap(users.map(toNode));
+        const allowed = (plan: Map<User, User>) => [...plan].every(([giver, to]) => !forbidden.get(giver.id)!.has(to.id));
+
+        let plan = new Map<User, User>([[santa, recipient]]);
+        if (!allowed(plan)) {
+            const swaps = users
+                .filter(other => other.id !== leaver.id && other.id !== santa.id && links.has(other.id))
+                .map(other => new Map<User, User>([[santa, links.get(other.id)!], [other, recipient]]))
+                .filter(allowed);
+            if (!swaps.length) {
+                throw new BadRequestException(`${leaver.name}'s Santa cannot take over anyone's recipient under the family and last-year rules. Run the draw again.`);
+            }
+            const cost = (swap: Map<User, User>) => [...swap.keys()].filter(user => opened.has(user.id)).length;
+            const cheapest = Math.min(...swaps.map(cost));
+            const best = swaps.filter(swap => cost(swap) === cheapest);
+            plan = best[crypto.randomInt(best.length)];
+        }
+
+        const debug = process.env.NODE_ENV === 'development' && process.env.STORE_DEBUG_ASSIGNMENTS === 'true';
+        for (const [giver, newRecipient] of plan) {
+            const assignment = this.encryptionService.reencryptGiftingTo(giver, newRecipient.name);
+            if (debug) {
+                assignment.giftingToDebug = newRecipient.name;
+            }
+            await this.userRepository.update(assignment, { where: { id: giver.id }, transaction });
+        }
+        await this.userRepository.update(ASSIGNMENT_CLEARED, { where: { id: leaver.id }, transaction });
+        return { changed: [...plan.keys()], keepsOneChain: plan.size === 1 };
     }
 
     /** Who gives to whom right now. Throws unless the draw is a clean one-to-one assignment (latecomers aside). */

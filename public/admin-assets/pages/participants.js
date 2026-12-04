@@ -4,7 +4,7 @@ import { pageHead, formDialog, confirmDialog, toast, toastWarnings, downloadCsv 
 import { dataTable } from '../lib/table.js';
 import { fmtDateTime, relTime } from '../lib/format.js';
 import { navigate, setQuery } from '../lib/router.js';
-import { missionBadge } from './shared.js';
+import { missionBadge, deleteDrawNote, showWithdrawResult } from './shared.js';
 import { profileFields, readProfile } from './participant-form.js';
 import { signupDialog } from './signup-dialog.js';
 
@@ -131,7 +131,7 @@ export async function render(view, { query }) {
         if (!participant) return;
         const ok = await confirmDialog({
             title: `Delete ${participant.name}?`,
-            message: html`This removes their profile, dossier, photo and audio. ${participant.hasAssignment ? html`<strong>They are part of the current draw, so the draw must be run again.</strong>` : ''}`,
+            message: html`This removes their profile, dossier, photo and audio. ${deleteDrawNote(participant)}`,
             confirmLabel: 'Delete participant',
             danger: true,
         });
@@ -140,6 +140,7 @@ export async function render(view, { query }) {
             const result = await api(`/participants/${participant.id}`, { method: 'DELETE' });
             toast(`Deleted ${participant.name}`);
             toastWarnings(result.warnings);
+            showWithdrawResult(participant.name, result.draw);
             table.setRows(table.state.rows.filter(p => p.id !== participant.id));
         } catch (err) {
             toast(err.message, 'error');

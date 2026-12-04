@@ -211,21 +211,49 @@ export class ParticipantsService {
         if (user.id === actor.id) {
             throw new BadRequestException('You cannot delete yourself.');
         }
-        const drawn = !!user.giftingTo;
-        await this.sequelize.transaction(async transaction => {
+        const activity = user.giftingTo
+            ? await this.analyticsService.participantActivity(groupId, await this.drawService.currentSeasonStart(groupId))
+            : new Map();
+        const openedAt = (userId: number) => activity.get(userId)?.firstReveal ?? null;
+        const opened = new Set([...activity.keys()].filter(userId => openedAt(userId)));
+        const warnings: string[] = [];
+
+        // Their Santa takes over their recipient (see DrawService.withdraw). When the draw cannot be mended,
+        // they are still deleted and the admin is told to run the draw again, as before.
+        const withdrawn = await this.sequelize.transaction(async transaction => {
+            let result: Awaited<ReturnType<DrawService['withdraw']>> = null;
+            if (user.giftingTo) {
+                try {
+                    result = await this.drawService.withdraw(groupId, id, opened, transaction);
+                } catch (err) {
+                    if (!(err instanceof BadRequestException)) throw err;
+                    warnings.push(`${user.name} was deleted, but the draw could not be mended: ${err.message}`);
+                }
+            }
             await this.userRepository.update({ lastYearGiftingToId: null }, { where: { lastYearGiftingToId: id }, transaction });
             await Dossier.destroy({ where: { userId: id }, transaction });
             await this.userRepository.destroy({ where: { id, groupId }, transaction });
+            return result;
         });
+        const changed = withdrawn?.changed ?? [];
         await this.auditService.log(actor, {
             groupId,
             action: 'participant.delete',
             entityType: 'participant',
             entityId: id,
-            summary: `Deleted ${user.name}`,
-            details: { email: user.email },
+            summary: withdrawn
+                ? `Deleted ${user.name} and took them out of the draw (${changed.length} Santa${changed.length === 1 ? '' : 's'} got a new recipient)`
+                : `Deleted ${user.name}`,
+            details: { email: user.email, ...(withdrawn && { changedIds: changed.map(santa => santa.id), keepsOneChain: withdrawn.keepsOneChain }) },
         });
-        return { warnings: drawn ? ['This person was part of the current draw. Run the draw again.'] : [] };
+        return {
+            warnings,
+            draw: withdrawn && {
+                affected: changed.map(santa => ({ id: santa.id, name: santa.name, openedAt: openedAt(santa.id) }))
+                    .sort((a, b) => Number(!b.openedAt) - Number(!a.openedAt) || a.name.localeCompare(b.name)),
+                keepsOneChain: withdrawn.keepsOneChain,
+            },
+        };
     }
 
     /**

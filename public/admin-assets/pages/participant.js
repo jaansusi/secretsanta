@@ -3,7 +3,7 @@ import { html, mount, $, on } from '../lib/dom.js';
 import { pageHead, confirmDialog, formDialog, infoDialog, toast, toastWarnings, setDirty, copyText, emptyState, info } from '../lib/ui.js';
 import { fmtBytes, fmtDateTime, relTime } from '../lib/format.js';
 import { navigate } from '../lib/router.js';
-import { auditItem, eventItem } from './shared.js';
+import { auditItem, eventItem, deleteDrawNote, showWithdrawResult } from './shared.js';
 import { profileFields, readProfile } from './participant-form.js';
 
 const MAX_UPLOAD = 20 * 1024 * 1024;
@@ -393,7 +393,7 @@ export async function render(view, { params }) {
     on(view, 'click', '#deleteParticipant', async () => {
         const ok = await confirmDialog({
             title: `Delete ${participant.name}?`,
-            message: html`This removes their profile, dossier, photo and audio. ${participant.hasAssignment ? html`<strong>They are part of the current draw, so the draw must be run again.</strong>` : ''}`,
+            message: html`This removes their profile, dossier, photo and audio. ${deleteDrawNote(participant)}`,
             confirmLabel: 'Delete participant',
             danger: true,
         });
@@ -402,6 +402,7 @@ export async function render(view, { params }) {
             const result = await api(`/participants/${id}`, { method: 'DELETE' });
             toast(`Deleted ${participant.name}`);
             toastWarnings(result.warnings);
+            showWithdrawResult(participant.name, result.draw);
             setDirty(false);
             navigate('/admin/participants');
         } catch (err) {

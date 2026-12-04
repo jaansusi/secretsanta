@@ -297,3 +297,78 @@ describe('EncryptionService', () => {
         expect(santa.giftingTo).toBe(Buffer.from('Jüri Tamm').toString('base64'));
     });
 });
+
+describe('DrawService: taking a dropout out of the draw', () => {
+    const chain = (users: FakeUser[], encryption: EncryptionService) => {
+        const byName = new Map(users.map(u => [u.name, u]));
+        return new Map(users.filter(u => u.giftingTo).map(u => [u.id, byName.get(encryption.decryptGiftingTo(u as any))!.id]));
+    };
+    /** Writes fixed loops, e.g. [[1, 2, 3]] means 1 -> 2 -> 3 -> 1. */
+    const draw = (users: FakeUser[], encryption: EncryptionService, ...loops: number[][]) => loops.forEach(order => order.forEach((id, i) => {
+        const santa = users.find(u => u.id === id)!;
+        const recipient = users.find(u => u.id === order[(i + 1) % order.length])!;
+        Object.assign(santa, encryption.reencryptGiftingTo({ ...santa, decryptionCode: santa.decryptionCode || `code-${id}` } as any, recipient.name));
+    }));
+    const transaction = { LOCK: { UPDATE: 'UPDATE' } } as any;
+    /** Withdraws, then deletes them like ParticipantsService.remove does. */
+    const withdraw = async (service: DrawService, users: FakeUser[], id: number, opened = new Set<number>()) => {
+        const result = await service.withdraw(GROUP, id, opened, transaction);
+        users.splice(users.findIndex(u => u.id === id), 1);
+        return result;
+    };
+
+    it('hands their recipient to their Santa and leaves everyone else, and every link, as it was', async () => {
+        const { service, users, encryption } = setup([{ id: 1, name: 'Ann' }, { id: 2, name: 'Ben' }, { id: 3, name: 'Cat' }, { id: 4, name: 'Dan' }, { id: 5, name: 'Eve' }]);
+        draw(users, encryption, [1, 2, 3, 4, 5]);
+        const codes = new Map(users.map(u => [u.id, u.decryptionCode]));
+        const result = await withdraw(service, users, 3);
+        expect(result!.changed.map(u => u.id)).toEqual([2]);
+        expect(result!.keepsOneChain).toBe(true);
+        expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 2, 2: 4, 4: 5, 5: 1 });
+        for (const u of users) expect(u.decryptionCode).toBe(codes.get(u.id));
+        const status = await service.status(GROUP);
+        expect(status.state).toBe('valid');
+        expect(status.checks.find(c => c.key === 'single_chain')!.status).toBe('pass');
+    });
+
+    it('swaps with another Santa when their own Santa may not take over, preferring one who has not opened', async () => {
+        // 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 1. Dropping 2 would make 1 give to 3, but they are family.
+        const { service, users, encryption } = setup([
+            { id: 1, name: 'P1', familyId: 9 }, { id: 2, name: 'P2' }, { id: 3, name: 'P3', familyId: 9 },
+            { id: 4, name: 'P4' }, { id: 5, name: 'P5' }, { id: 6, name: 'P6' },
+        ]);
+        draw(users, encryption, [1, 2, 3, 4, 5, 6]);
+        // Everyone but 5 opened: 1 takes 5's recipient (6) and 5 gives to 3.
+        const result = await withdraw(service, users, 2, new Set([1, 3, 4, 6]));
+        expect(result!.changed.map(u => u.id)).toEqual([1, 5]);
+        expect(result!.keepsOneChain).toBe(false);
+        expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 6, 6: 1, 5: 3, 3: 4, 4: 5 });
+        expect((await service.status(GROUP)).state).toBe('valid');
+    });
+
+    it('mends a two-person loop, where their Santa is also their recipient', async () => {
+        const { service, users, encryption } = setup(Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `P${i + 1}` })));
+        draw(users, encryption, [1, 2], [3, 4, 5]);
+        const result = await withdraw(service, users, 2);
+        expect(result!.changed.map(u => u.id)[0]).toBe(1);
+        expect(result!.changed).toHaveLength(2);
+        expect((await service.status(GROUP)).state).toBe('valid');
+    });
+
+    it('does nothing for someone outside the draw', async () => {
+        const { service, users, encryption } = setup([{ id: 1, name: 'Ann' }, { id: 2, name: 'Ben' }, { id: 3, name: 'Cat' }, { id: 4, name: 'Liz' }]);
+        draw(users, encryption, [1, 2, 3]);
+        const before = chain(users, encryption);
+        expect(await service.withdraw(GROUP, 4, new Set(), transaction)).toBeNull();
+        expect(chain(users, encryption)).toEqual(before);
+    });
+
+    it('refuses, and leaves the draw alone, when no re-wiring follows the rules', async () => {
+        // 1 -> 2 -> 3 -> 1. Dropping 2: 1 -> 3 is family, and the only swap is 1 -> 1.
+        const { service, users, encryption } = setup([{ id: 1, name: 'Ann', familyId: 9 }, { id: 2, name: 'Ben' }, { id: 3, name: 'Cat', familyId: 9 }]);
+        draw(users, encryption, [1, 2, 3]);
+        const before = users.map(u => ({ ...u }));
+        await expect(service.withdraw(GROUP, 2, new Set(), transaction)).rejects.toThrow('Run the draw again');
+        expect(users).toEqual(before);
+    });
+});
