@@ -54,6 +54,13 @@ sidebar. The panel is a small single-page app in
   rules. Nobody else changes and every existing link keeps working. "Automatic" picks someone who has not opened their
   mission yet and keeps the pair hidden from the admin. Until someone is in a draw, the home page tells them
   "Vara veel, jõuluvana alles mõtleb."
+- **Maze game**: the scoreboard and every recorded game of the maze bonus mission (`/labyrint`), with filters. A game
+  opens to every action it was played with (moves, wall hits, undos, pauses), replayable on the board. The browser
+  sends those actions as the game is played and the server replays them through the rules on every save
+  (`src/maze/maze-replay.ts`): a result only counts if the actions add up to it, and a save that fails is refused and
+  listed under "Refused saves". Games with no action log, inhuman or script-like timing, or refused saves are flagged
+  (`src/maze/maze-audit.ts`). "Disqualify" takes a finished game off the scoreboard without deleting anything; it can
+  be reinstated. The check proves a game is possible and consistent, not that the player found the solution themselves.
 - **Analytics**: visitors, missions opened, Santa listen-through, funnel, devices, browsers, time of day, per-participant engagement.
 - **Activity log**: every admin change and every recorded site event.
 - **Settings**: open/close missions, closed message, exchange date, budget, letter link, organiser notes.

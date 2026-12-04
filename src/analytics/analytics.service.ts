@@ -20,6 +20,8 @@ export interface TrackOptions {
     /** Defaults to the participant's group; events without a participant have no group. */
     groupId?: number | null;
     meta?: Record<string, unknown>;
+    /** Record the event even when the request looks automated (curl, scripts), which is otherwise ignored. */
+    includeBots?: boolean;
 }
 
 export interface ReportRange {
@@ -55,7 +57,7 @@ export class AnalyticsService {
     public async track(type: EventType, request: Request | null, options: TrackOptions = {}): Promise<void> {
         try {
             const userAgent = request?.headers['user-agent'];
-            if (request && isBot(userAgent)) {
+            if (request && !options.includeBots && isBot(userAgent)) {
                 return;
             }
             const parsed = parseUserAgent(userAgent);

@@ -1,6 +1,8 @@
 /**
- * The maze event log the browser sends with each save (see MazeGameEvent). Parsing is forgiving: an
- * event that does not make sense is dropped, never the save it came with, since the log is report data.
+ * The maze event log the browser sends with each save (see MazeGameEvent): every action of the game, in
+ * order. The log is what a result is checked against (see maze-replay.ts), so parsing is strict about
+ * everything the rules depend on: one event that does not make sense refuses the whole save. Only the
+ * descriptive parts (how it was steered, when) are read forgivingly.
  */
 export const MAZE_EVENT_TYPES = ['move', 'blocked', 'undo', 'resume', 'restart', 'away', 'back', 'cheat', 'solve'] as const;
 export type MazeEventType = (typeof MAZE_EVENT_TYPES)[number];
@@ -36,52 +38,64 @@ export interface MazeEventRow {
     at: Date;
 }
 
+/** A save whose event log is malformed. Never sent by the game itself. */
+export class MazeEventError extends Error { }
+
+/** Event types that carry the direction swiped or taken back. */
+const WITH_DIR: MazeEventType[] = ['move', 'blocked', 'undo', 'cheat'];
+
 /**
- * Reads the events of one save. `clientNow` is the browser's clock when it sent them: the difference to
- * `serverNow` moves each event's time onto the server's clock, so times from devices with a wrong clock
- * still line up with startedAt and finishedAt.
+ * Reads the events of one save, in order. `clientNow` is the browser's clock when it sent them: the
+ * difference to `serverNow` moves each event's time onto the server's clock, so times from devices with
+ * a wrong clock still line up with startedAt and finishedAt. Throws MazeEventError on a malformed log.
  */
 export function readEvents(raw: unknown, clientNow: unknown, serverNow: number): MazeEventRow[] {
-    if (!Array.isArray(raw)) return [];
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) throw new MazeEventError('events is not a list');
+    if (raw.length > MAX_EVENTS_PER_SAVE) throw new MazeEventError(`more than ${MAX_EVENTS_PER_SAVE} events in one save`);
     const skew = typeof clientNow === 'number' && Number.isFinite(clientNow) ? serverNow - clientNow : 0;
-    const out: MazeEventRow[] = [];
     const seen = new Set<number>();
-    for (const event of raw.slice(0, MAX_EVENTS_PER_SAVE)) {
+    const out = raw.map(event => {
         const row = readEvent(event, skew, serverNow);
-        if (row && !seen.has(row.seq)) {
-            seen.add(row.seq);
-            out.push(row);
-        }
-    }
-    return out;
+        if (seen.has(row.seq)) throw new MazeEventError(`event #${row.seq} sent twice in one save`);
+        seen.add(row.seq);
+        return row;
+    });
+    return out.sort((a, b) => a.seq - b.seq);
 }
 
-function readEvent(event: unknown, skew: number, serverNow: number): MazeEventRow | null {
-    if (!event || typeof event !== 'object') return null;
+function readEvent(event: unknown, skew: number, serverNow: number): MazeEventRow {
+    if (!event || typeof event !== 'object') throw new MazeEventError('an event is not an object');
     const e = event as Record<string, unknown>;
+    if (!Number.isSafeInteger(e.seq) || (e.seq as number) < 0 || (e.seq as number) > MAX_SEQ) throw new MazeEventError('an event has no valid number');
+    const seq = e.seq as number;
     const type = e.type as MazeEventType;
-    if (!MAZE_EVENT_TYPES.includes(type)) return null;
-    if (!Number.isSafeInteger(e.seq) || (e.seq as number) < 0 || (e.seq as number) > MAX_SEQ) return null;
+    if (!MAZE_EVENT_TYPES.includes(type)) throw new MazeEventError(`event #${seq} has an unknown type`);
+    const dir = typeof e.dir === 'string' && DIRS.has(e.dir) ? e.dir : null;
+    if (WITH_DIR.includes(type) && !dir) throw new MazeEventError(`event #${seq} (${type}) has no direction`);
+    const reason = typeof e.reason === 'string' && REASONS[type]?.has(e.reason) ? e.reason : null;
+    if (type === 'blocked' && !reason) throw new MazeEventError(`event #${seq} (blocked) does not say what blocked it`);
+    const ball = readCell(e.ball);
+    const maze = readCell(e.maze);
+    if (!ball || !maze) throw new MazeEventError(`event #${seq} (${type}) does not say where Santa and the maze are`);
     const at = typeof e.at === 'number' && Number.isFinite(e.at) ? Math.min(e.at + skew, serverNow) : serverNow;
-    const [ballX, ballY] = readCell(e.ball);
-    const [mazeX, mazeY] = readCell(e.maze);
     return {
-        seq: e.seq as number,
+        seq,
         type,
-        dir: typeof e.dir === 'string' && DIRS.has(e.dir) ? e.dir : null,
+        dir: WITH_DIR.includes(type) ? dir : null,
         input: typeof e.input === 'string' && INPUTS.has(e.input) ? e.input : null,
-        reason: typeof e.reason === 'string' && REASONS[type]?.has(e.reason) ? e.reason : null,
-        ballX,
-        ballY,
-        mazeX,
-        mazeY,
+        reason,
+        ballX: ball[0],
+        ballY: ball[1],
+        mazeX: maze[0],
+        mazeY: maze[1],
         at: new Date(at),
     };
 }
 
-function readCell(value: unknown): [number | null, number | null] {
+function readCell(value: unknown): [number, number] | null {
     const ok = (n: unknown) => Number.isInteger(n) && (n as number) >= -100 && (n as number) <= 100;
-    return Array.isArray(value) && value.length === 2 && ok(value[0]) && ok(value[1]) ? [value[0], value[1]] : [null, null];
+    return Array.isArray(value) && value.length === 2 && ok(value[0]) && ok(value[1]) ? [value[0], value[1]] : null;
 }
 
 /**

@@ -1,5 +1,6 @@
 // Maze minigame, shown in place of the dossier (window.MazeView, used by index.js). Rules: /js/maze-engine.js,
-// shared with the server, which replays every solution.
+// shared with the server. Every action (move, wall hit, undo, ...) is logged and sent as the agent plays; the
+// server replays that log through the rules and only counts a result the log adds up to.
 (function () {
     const C = 40;                      // one cell in SVG user units
     const NS = 'http://www.w3.org/2000/svg';
@@ -10,11 +11,13 @@
     const game = { index: 0, level: null, state: null, history: [], moves: '', solved: false, submitting: false, inputs: '' };
     // Not shown anywhere: swiping up, up, down, down, left, right, left, right ends the game with 67 moves.
     const SECRET = 'UUDDLRLR';
-    // The recorded game on the server: created on the first move, its path saved as the agent plays.
+    // The recorded game on the server: created on the first move, its actions saved as the agent plays.
     // `log` holds the events not yet saved (each numbered by `seq`); `away` is set while the agent has
-    // left the maze mid-game, so coming back is logged once.
-    const record = { attempt: 0, gameId: null, actions: 0, starting: null, timer: null, synced: '', log: [], seq: 0, away: false };
-    const MAX_LOG = 2000;              // unsaved events kept (offline for a long time: the oldest go)
+    // left the maze mid-game, so coming back is logged once. `waiting` is when the oldest unsent save
+    // was first put off.
+    const record = { attempt: 0, gameId: null, starting: null, timer: null, waiting: 0, log: [], seq: 0, away: false };
+    const SYNC_DELAY = 800;            // moves come in bursts: a save waits this long for the next one
+    const SYNC_MAX_WAIT = 4000;        // ...but never longer than this, however fast the agent plays
     const LOG_BATCH = 300;             // events per save (keeps a closing page's save small)
     const FINISH_BATCH = 500;          // events a finish may carry (the server's limit per save)
     let parts = null;                  // SVG elements of the current level
@@ -43,28 +46,30 @@
 
     const progressKey = id => 'maze-progress-' + id;
     function saveProgress() {
-        const value = JSON.stringify({ gameId: record.gameId, moves: game.moves, actions: record.actions, log: record.log, seq: record.seq });
+        const value = JSON.stringify({ gameId: record.gameId, moves: game.moves, log: record.log, seq: record.seq });
         try { localStorage.setItem(progressKey(game.level.id), value); } catch (e) { /* no storage */ }
     }
     function clearProgress(id) {
         try { localStorage.removeItem(progressKey(id)); } catch (e) { /* no storage */ }
     }
     /**
-     * { gameId, moves, actions, log, seq } of an unfinished game in this browser (gameId null if never
-     * saved; log: its events not yet saved, seq: the next event number).
+     * { gameId, moves, log, seq } of an unfinished game in this browser (gameId null if never saved;
+     * log: its events not yet saved, seq: the next event number), or null when there is none that can
+     * be carried on: the server only accepts a game whose every action it has been sent.
      */
     function loadProgress(id) {
-        let raw = '';
-        try { raw = localStorage.getItem(progressKey(id)) || ''; } catch (e) { return { gameId: null, moves: '', actions: 0, log: [], seq: 0 }; }
         try {
-            const saved = JSON.parse(raw);
-            if (saved && typeof saved.moves === 'string') {
-                const log = Array.isArray(saved.log) ? saved.log.filter(e => e && Number.isInteger(e.seq)) : [];
-                const seq = Math.max(saved.seq | 0, ...log.map(e => e.seq + 1));
-                return { gameId: Number.isInteger(saved.gameId) ? saved.gameId : null, moves: saved.moves, actions: saved.actions | 0, log, seq };
-            }
-        } catch (e) { /* an older plain move string */ }
-        return { gameId: null, moves: /^[UDLR]*$/.test(raw) ? raw : '', actions: raw.length, log: [], seq: 0 };
+            const saved = JSON.parse(localStorage.getItem(progressKey(id)) || 'null');
+            if (!saved || typeof saved.moves !== 'string') return null;
+            const log = Array.isArray(saved.log) ? saved.log.filter(e => e && Number.isInteger(e.seq)) : [];
+            const seq = Math.max(saved.seq | 0, ...log.map(e => e.seq + 1));
+            const gameId = Number.isInteger(saved.gameId) ? saved.gameId : null;
+            // Never saved to the server: the events here must be the whole game, from its first.
+            if (!gameId && (!log.length || log[0].seq !== 0)) return null;
+            return { gameId, moves: saved.moves, log, seq };
+        } catch (e) {
+            return null;                // no storage, or progress in a format no longer used
+        }
     }
 
     // ---- recording games on the server ---------------------------------------------------------
@@ -99,12 +104,12 @@
         if (game.solved || !game.state) return;
         const s = game.state;
         record.log.push(Object.assign({ seq: record.seq++, type, at: Date.now(), ball: [s.bx, s.by], maze: [s.ox, s.oy] }, details));
-        if (record.log.length > MAX_LOG) record.log.splice(0, record.log.length - MAX_LOG);
     }
 
     /**
      * The events for the next save, with this browser's clock so the server can line their times up.
-     * A finish sends the newest `limit` (it is the game's last save); other saves the oldest, in order.
+     * A finish sends the newest `limit` (it is the game's last save; end() sends any older ones first);
+     * other saves the oldest, in order. The server needs every event, with none skipped.
      */
     function logPart(limit) {
         return { events: limit ? record.log.slice(-limit) : record.log.slice(0, LOG_BATCH), now: Date.now() };
@@ -122,48 +127,57 @@
         return !game.solved && !!(record.gameId || record.starting || game.moves);
     }
 
-    /** Saves the current path soon (moves come in bursts; one save covers them). */
+    /**
+     * Saves the new events soon: moves come in bursts and one save covers them, but a save is never put
+     * off for long, so the server sees a game as it is played and not all at once at the end.
+     */
     function scheduleSync() {
         clearTimeout(record.timer);
-        record.timer = setTimeout(() => syncNow(), 800);
+        if (!record.waiting) record.waiting = Date.now();
+        const wait = Math.min(SYNC_DELAY, Math.max(0, record.waiting + SYNC_MAX_WAIT - Date.now()));
+        record.timer = setTimeout(() => syncNow(), wait);
     }
 
     /**
-     * Saves the current path and new events now, if anything changed since the last save. Never
-     * interrupts play. A game still being created is saved once it exists.
+     * Saves the events not yet saved, if there are any. Never interrupts play. A game still being
+     * created is saved once it exists.
      */
     function syncNow({ keepalive = false } = {}) {
         clearTimeout(record.timer);
+        record.waiting = 0;
         if (game.solved) return Promise.resolve();
         const target = record.gameId ? Promise.resolve(record.gameId) : record.starting;
         if (!target) return Promise.resolve();
         const attempt = record.attempt;
-        const body = Object.assign({ moves: game.moves, actions: record.actions }, logPart());
-        const key = body.moves + '|' + body.actions;
-        if (record.synced === key && !body.events.length) return Promise.resolve();
+        const body = logPart();
+        if (!body.events.length) return Promise.resolve();
         let savedTo = null;
         return target
             .then(gameId => api('games/' + (savedTo = gameId) + '/progress', body, { keepalive }))
             .then(() => {
                 if (attempt !== record.attempt) return;
-                record.synced = key;
                 logSaved(body.events);
                 saveProgress();
                 if (record.log.length) scheduleSync();
             })
             .catch(err => {
-                // The game is gone (the admin reset the scoreboard): the next move records a new one.
-                if (err.status === 404 && attempt === record.attempt && record.gameId === savedTo) forgetGame();
+                if (attempt !== record.attempt || record.gameId !== savedTo || game.solved) return;
+                // The game is gone (the admin reset the scoreboard), or the server could not follow its
+                // actions (422): it cannot be carried on, so the level starts over as a new game.
+                if (err.status === 404) startOver('Edetabel lähtestati. Alusta otsast.');
+                else if (err.status === 422) startOver(err.message);
                 /* otherwise the next move or page close tries again */
             });
     }
 
-    /** Drops the current game's server id, so the path so far is recorded as a new game. */
-    function forgetGame() {
+    /** Gives up the current game, which the server no longer takes, and opens the level afresh. */
+    function startOver(message) {
         record.gameId = null;
         record.starting = null;
-        record.synced = '';
-        if (!game.solved) saveProgress();   // a finished game's progress is already cleared
+        record.log = [];
+        clearProgress(game.level.id);
+        openLevel(game.index, { resume: false });
+        setHint(message);
     }
 
     /**
@@ -175,9 +189,7 @@
         syncNow();
         record.attempt++;
         record.gameId = saved ? saved.gameId : null;
-        record.actions = saved ? Math.max(saved.actions, saved.moves.length) : 0;
         record.starting = null;
-        record.synced = '';
         record.log = saved ? saved.log : [];
         record.seq = saved ? saved.seq : 0;
         record.away = false;
@@ -359,7 +371,7 @@
     function openLevel(index, { resume = true, ending = null } = {}) {
         const def = data.levels[index];
         const saved = resume ? loadProgress(def.id) : null;
-        newAttempt(saved && (saved.moves || saved.gameId) ? saved : null, ending);
+        newAttempt(saved, ending);
         game.index = index;
         game.level = Object.assign(Engine.parseLevel(def), { par: def.par });
         game.state = game.level.start;
@@ -382,7 +394,7 @@
         renderLevels();
         renderStatus();
         if (game.moves.length) setHint('Jätkad pooleli jäänud katset.');
-        if (saved && (saved.moves || saved.gameId)) {
+        if (saved) {
             note('resume');
             saveProgress();
         }
@@ -395,7 +407,7 @@
         game.inputs = (game.inputs + direction).slice(-SECRET.length);
         if (game.inputs === SECRET) {
             note('cheat', { dir: direction, input });
-            end(gameId => api('games/' + gameId + '/cheat', Object.assign({ code: SECRET }, logPart(FINISH_BATCH))));
+            end(gameId => api('games/' + gameId + '/cheat', logPart(FINISH_BATCH)));
             return;
         }
         const result = Engine.step(game.level, game.state, direction);
@@ -410,14 +422,13 @@
         game.history.push(game.state);
         game.state = result.state;
         game.moves += direction;
-        record.actions++;
         note('move', { dir: direction, input });
         setHint('');
         place(true);
         renderStatus();
         if (Engine.solved(game.level, game.state)) {
             note('solve');
-            const finished = { moves: game.moves, actions: record.actions };
+            const finished = { moves: game.moves };
             end(gameId => api('games/' + gameId + '/finish', Object.assign({}, finished, logPart(FINISH_BATCH))));
         } else {
             saveProgress();
@@ -453,15 +464,16 @@
         clearProgress(level.id);
         clearTimeout(record.timer);
         renderStatus();
-        const send = () => ensureGame().then(gameId => {
+        ensureGame().then(async gameId => {
             if (!gameId) throw new Error('Mängu ei õnnestunud alustada.');
+            // The server checks the result against every action of the game: any not saved yet that
+            // do not fit in the finish go first, oldest first.
+            while (record.log.length > FINISH_BATCH) {
+                const part = logPart();
+                await api('games/' + gameId + '/progress', part);
+                logSaved(part.events);
+            }
             return submit(gameId);
-        });
-        send().catch(err => {
-            // The game was archived meanwhile (scoreboard reset): record this finish as a new game.
-            if (err.status !== 404 || attempt !== record.attempt) throw err;
-            forgetGame();
-            return send();
         }).then(response => {
             if (attempt === record.attempt) record.log = [];   // the finish carried them
             data.results = response.results;
@@ -483,7 +495,10 @@
             const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
             $('scoreboard').closest('header').scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'start' });
         }).catch(err => {
-            setHint('Tulemust ei õnnestunud salvestada: ' + err.message);
+            // 404: the game was archived meanwhile (the admin reset the scoreboard).
+            setHint(err.status === 404
+                ? 'Edetabel lähtestati mängu ajal ja see tulemus ei läinud kirja. Alusta otsast.'
+                : 'Tulemust ei õnnestunud salvestada: ' + err.message);
             $('win').classList.add('hidden');
         }).finally(() => {
             game.submitting = false;

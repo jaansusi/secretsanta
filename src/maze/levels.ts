@@ -1,7 +1,8 @@
 import { LevelDefinition, MazeEngine, ParsedLevel } from './maze-engine';
+import { solveLevel } from './maze-solver';
 
 /**
- * The maze levels. `par` (the shortest solution) is computed by the engine's solver at startup, so editing a level can never leave a stale target.
+ * The maze levels. `par` (the shortest solution) is computed by the solver at startup, so editing a level can never leave a stale target.
  * Ids are stored with results: keep them stable, and add new levels with new ids.
  */
 export const LEVEL_DEFINITIONS: LevelDefinition[] = [
@@ -44,7 +45,7 @@ export interface Level {
 function load(): Level[] {
     return LEVEL_DEFINITIONS.map(definition => {
         const parsed = MazeEngine.parseLevel(definition);
-        const solution = MazeEngine.solve(parsed);
+        const solution = solveLevel(parsed);
         if (solution === null) {
             throw new Error(`Maze level ${definition.id} (${definition.name}) has no solution`);
         }

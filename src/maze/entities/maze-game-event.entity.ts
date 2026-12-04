@@ -5,8 +5,9 @@ import type { MazeEventType } from '../maze-events';
 /**
  * One thing that happened in a maze game, in order: every move (also ones that hit a wall and were not
  * made), undo, resume, restart, the maze being left and come back to, the cheat code and the solve.
- * Append-only, recorded by the browser and sent with the game's progress saves; a game can be replayed
- * move by move from these rows. Report data only: scores never depend on them.
+ * Append-only, recorded by the browser and sent with the game's saves. The server replays these rows
+ * through the rules before it accepts a save (maze-replay.ts): a game's path and result are what its
+ * events add up to.
  */
 @Table({
     tableName: 'maze_game_event',

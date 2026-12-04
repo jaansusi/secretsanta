@@ -15,6 +15,7 @@ export const EVENT_TYPES = {
     maze_open: 'Opened the maze',
     maze_start: 'Started a maze game',
     maze_complete: 'Finished a maze game',
+    maze_rejected: 'Sent a maze result that failed the check',
     signup_view: 'Opened the sign-up link',
     signup: 'Signed up with the sign-up link',
 } as const;

@@ -1,6 +1,7 @@
 /*
  * Rules of the maze minigame, shared by the browser (window.MazeEngine) and the server (require), so a
- * submitted solution is replayed with exactly the rules the player saw.
+ * submitted solution is replayed with exactly the rules the player saw. Only the rules: the solver that
+ * finds the shortest solution stays on the server (src/maze/maze-solver.ts).
  *
  * The world is a fixed grid of cells. The maze is a rigid set of walls inside its own w x h box,
  * placed at an offset in the world. The player moves the MAZE one cell at a time, never the ball:
@@ -108,29 +109,6 @@
         return { ok: solved(level, state), reason: solved(level, state) ? null : 'the ball is not on the door', moves: moves.length, state: state };
     }
 
-    /** Breadth-first search: the shortest solution as a move string, or null if there is none. */
-    function solve(level) {
-        var key = function (s) { return s.ox + ',' + s.oy + ',' + s.bx + ',' + s.by; };
-        var queue = [level.start];
-        var seen = {};
-        seen[key(level.start)] = '';
-        for (var head = 0; head < queue.length; head++) {
-            var state = queue[head];
-            var path = seen[key(state)];
-            if (solved(level, state)) return path;
-            for (var move in DIRECTIONS) {
-                var result = step(level, state, move);
-                if (result.blocked) continue;
-                var k = key(result.state);
-                if (seen[k] === undefined) {
-                    seen[k] = path + move;
-                    queue.push(result.state);
-                }
-            }
-        }
-        return null;
-    }
-
     /** 3 stars at the shortest solution, 2 within half again as many moves, 1 for any solution. */
     function stars(moves, par) {
         if (moves <= par) return 3;
@@ -138,5 +116,5 @@
         return 1;
     }
 
-    return { DIRECTIONS: DIRECTIONS, parseLevel: parseLevel, step: step, solved: solved, replay: replay, solve: solve, stars: stars };
+    return { DIRECTIONS: DIRECTIONS, parseLevel: parseLevel, step: step, solved: solved, replay: replay, stars: stars };
 }));

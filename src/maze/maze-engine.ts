@@ -40,7 +40,7 @@ interface Engine {
     parseLevel(def: LevelDefinition): ParsedLevel;
     step(level: ParsedLevel, state: MazeState, move: Move): { state: MazeState; pushed: boolean; blocked?: undefined } | { blocked: 'edge' | 'ball' };
     replay(level: ParsedLevel, moves: string): { ok: boolean; reason: string | null; moves: number; state: MazeState };
-    solve(level: ParsedLevel): string | null;
+    solved(level: ParsedLevel, state: MazeState): boolean;
     stars(moves: number, par: number): number;
 }
 

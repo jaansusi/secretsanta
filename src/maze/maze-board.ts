@@ -1,5 +1,7 @@
 /** One agent's best result on one level. */
 export interface BestResult {
+    /** The game this result comes from, when the rows had ids. */
+    gameId?: number;
     userId: number;
     level: number;
     moves: number;
@@ -73,6 +75,7 @@ export function tiedOnMoves(rows: Pick<BoardRow, 'userId' | 'levelsDone' | 'tota
 
 /** The fields of a played game (maze_game row) that the scoreboard needs. */
 export interface GameRow {
+    id?: number;
     userId: number;
     level: number;
     status: 'playing' | 'finished';
@@ -83,6 +86,8 @@ export interface GameRow {
     durationMs: number | null;
     /** Finished with the cheat code. */
     cheat?: boolean;
+    /** Taken off the scoreboard by the organiser: still a game played, never a result. */
+    disqualified?: boolean;
     updatedAt: Date;
 }
 
@@ -94,6 +99,8 @@ export interface PlayerStats {
     latestUnfinishedMoves: number | null;
     /** Games finished with the cheat code. */
     cheats: number;
+    /** Finished games the organiser took off the scoreboard. */
+    disqualified: number;
 }
 
 /** How long a finished game took. */
@@ -103,7 +110,8 @@ export function gameDuration(game: GameRow): number {
 
 /**
  * Turns every played game into each agent's best result per level (fewest moves among finished games,
- * then the fastest, then the earlier one) plus per-agent counts. Games of unknown levels are ignored.
+ * then the fastest, then the earlier one) plus per-agent counts. Games of unknown levels are ignored;
+ * disqualified games count as played but are nobody's result.
  */
 export function summarizeGames(games: GameRow[], starsFor: (level: number, moves: number) => number | null) {
     const best = new Map<string, BestResult>();
@@ -111,10 +119,14 @@ export function summarizeGames(games: GameRow[], starsFor: (level: number, moves
     const latestUnfinished = new Map<number, GameRow>();
     for (const game of games) {
         if (starsFor(game.level, game.moveCount) === null) continue;
-        const s = stats.get(game.userId) ?? { games: 0, finished: 0, lastPlayedAt: game.updatedAt, latestUnfinishedMoves: null, cheats: 0 };
+        const s = stats.get(game.userId) ?? { games: 0, finished: 0, lastPlayedAt: game.updatedAt, latestUnfinishedMoves: null, cheats: 0, disqualified: 0 };
         s.games++;
         if (game.updatedAt > s.lastPlayedAt) s.lastPlayedAt = game.updatedAt;
         stats.set(game.userId, s);
+        if (game.disqualified) {
+            s.disqualified++;
+            continue;
+        }
         if (game.status !== 'finished' || !game.finishedAt) {
             const current = latestUnfinished.get(game.userId);
             if (!current || game.updatedAt > current.updatedAt) latestUnfinished.set(game.userId, game);
@@ -130,7 +142,7 @@ export function summarizeGames(games: GameRow[], starsFor: (level: number, moves
             || (game.moveCount === existing.moves && (duration < existing.durationMs
                 || (duration === existing.durationMs && game.finishedAt < existing.completedAt)));
         best.set(key, better
-            ? { userId: game.userId, level: game.level, moves: game.moveCount, stars: starsFor(game.level, game.moveCount)!, durationMs: duration, completedAt: game.finishedAt, firstCompletedAt }
+            ? { gameId: game.id, userId: game.userId, level: game.level, moves: game.moveCount, stars: starsFor(game.level, game.moveCount)!, durationMs: duration, completedAt: game.finishedAt, firstCompletedAt }
             : { ...existing!, firstCompletedAt });
     }
     for (const [userId, game] of latestUnfinished) {

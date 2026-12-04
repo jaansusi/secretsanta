@@ -1,25 +1,34 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
-import { Op } from 'sequelize';
+import { Transaction } from 'sequelize';
 import { User } from 'src/user/entities/user.entity';
 import { UserService } from 'src/user/user.service';
 import { MazeGame } from './entities/maze-game.entity';
 import { MazeGameEvent } from './entities/maze-game-event.entity';
-import { MazeEventRow, readEvents, steeringInput } from './maze-events';
+import { MazeEventError, MazeEventRow, readEvents, steeringInput } from './maze-events';
 import { MazeEngine } from './maze-engine';
 import { LEVELS, Level, levelById } from './levels';
 import { rankBoard, summarizeGames, tiedOnMoves, GameRow } from './maze-board';
+import { CHEAT_MOVES, ReplayResult, replayLog } from './maze-replay';
 
-/** Longest move string accepted: far beyond any sensible game, small enough to replay instantly. */
+/** Longest path accepted: far beyond any sensible game, small enough to replay instantly. */
 const MAX_MOVES = 2000;
-/** Upper bound for the "moves made including undone ones" counter. */
-const MAX_ACTIONS = 100_000;
+
 /**
- * Hidden cheat: swiping (or pressing) up, up, down, down, left, right, left, right finishes the game
- * with CHEAT_MOVES moves. Nothing in the participant UI mentions it; the admin panel flags such games.
+ * A save the server refuses because it cannot have come from playing the game: the actions sent do not
+ * follow the rules, or do not add up to the result claimed. The game itself never sends one, so each is
+ * recorded for the organiser (MazeController). `code` and `detail` are for the admin panel; the player
+ * only gets `message`.
  */
-const CHEAT_CODE = 'UUDDLRLR';
-const CHEAT_MOVES = 67;
+export class MazeRejection extends UnprocessableEntityException {
+    constructor(
+        public readonly code: string,
+        public readonly detail: string,
+        message = 'Selle mängu käike ei õnnestunud kontrollida. Alusta otsast.',
+    ) {
+        super(message);
+    }
+}
 
 /** The event log part of a save, as the browser sends it: events, and its clock at sending time. */
 export interface EventLog {
@@ -42,6 +51,8 @@ export interface BoardDetails {
     durationMs: number;
     games: number;
     finished: number;
+    /** Finished games the organiser took off the scoreboard. */
+    disqualified: number;
 }
 
 export interface BoardView {
@@ -56,7 +67,7 @@ export interface BoardView {
         tieTimeMs?: number;
     } & Partial<BoardDetails>)[];
     /** Agents who have played but not finished anything yet (counts for the admin panel only). */
-    unfinished: { name: string; agentName?: string; me: boolean; games?: number; latestMoves?: number | null }[];
+    unfinished: { name: string; agentName?: string; me: boolean; games?: number; latestMoves?: number | null; disqualified?: number }[];
 }
 
 @Injectable()
@@ -84,80 +95,103 @@ export class MazeService {
     }
 
     /**
-     * Saves the current path of an unfinished game, and appends the events that came with it (a "restart"
-     * event ends the game as restarted). The path must be playable and not yet at the door.
+     * Saves the new actions of an unfinished game (a "restart" action ends it as restarted). The game's
+     * path is whatever its actions so far add up to, replayed from the start of the level.
      */
-    public async progress(userId: number, gameId: number, moves: unknown, actions: unknown, log: EventLog = {}): Promise<{ ok: true }> {
-        const game = await this.requireGame(userId, gameId);
-        const level = this.requireLevel(game.level);
-        const path = readMoves(moves, true);
-        const replay = MazeEngine.replay(level.parsed, path);
-        if (replay.moves !== path.length || replay.ok) {
-            // Not playable, or already at the door: finishing goes through finish().
-            throw new BadRequestException('Vigased käigud.');
-        }
-        const events = readEvents(log.events, log.now, Date.now());
-        await this.save(game, events, {
-            moves: path,
-            moveCount: path.length,
-            actions: readActions(actions, game.actions, path.length),
-            ...(events.some(event => event.type === 'restart') ? { endReason: 'restarted' } : {}),
+    public async progress(userId: number, gameId: number, log: EventLog = {}): Promise<{ ok: true }> {
+        const incoming = readLog(log, Date.now());
+        await this.locked(userId, gameId, async (game, level, transaction) => {
+            if (!incoming.length) return;
+            const { fresh, replay } = await this.play(game, level, incoming, transaction);
+            // Nothing new: an older save that arrived after a newer one.
+            if (!fresh.length) return;
+            if (replay.ended === 'solved' || replay.ended === 'cheat' || MazeEngine.solved(level.parsed, replay.state)) {
+                throw new MazeRejection('wrong-save', 'a progress save whose actions end the game: a finished game is sent as a finish');
+            }
+            await this.save(game, fresh, {
+                moves: replay.path,
+                moveCount: replay.path.length,
+                actions: replay.actions,
+                ...(replay.ended === 'restarted' ? { endReason: 'restarted' } : {}),
+            }, transaction);
         });
         return { ok: true };
     }
 
-    /** Finishes a game after replaying its moves; returns this game's result and whether it beat the agent's best. */
-    public async finish(userId: number, gameId: number, moves: unknown, actions: unknown, log: EventLog = {}) {
-        const game = await this.requireGame(userId, gameId);
-        const level = this.requireLevel(game.level);
-        const path = readMoves(moves, false);
-        if (!MazeEngine.replay(level.parsed, path).ok) {
-            throw new BadRequestException('See lahendus ei vii jõuluvana korstnasse.');
-        }
-        const previousBest = (await this.myResults(userId))[level.definition.id];
+    /**
+     * Finishes a game. The submitted path must solve the level, and the game's actions (the ones saved
+     * while playing plus the ones sent now) must replay, from the start of the level, to exactly that
+     * path and end with Santa in the chimney. Returns this game's result and whether it beat the agent's best.
+     */
+    public async finish(userId: number, gameId: number, moves: unknown, log: EventLog = {}) {
         const finishedAt = new Date();
-        await this.save(game, readEvents(log.events, log.now, finishedAt.getTime()), {
-            moves: path,
-            moveCount: path.length,
-            actions: readActions(actions, game.actions, path.length),
-            status: 'finished',
-            finishedAt,
-            durationMs: finishedAt.getTime() - new Date(game.startedAt).getTime(),
-            endReason: 'solved',
+        if (typeof moves !== 'string' || moves.length > MAX_MOVES || !/^[UDLR]+$/.test(moves)) {
+            throw new MazeRejection('bad-moves', 'the submitted path is not a list of moves', 'Vigased käigud.');
+        }
+        const incoming = readLog(log, finishedAt.getTime());
+        return this.locked(userId, gameId, async (game, level, transaction) => {
+            if (!MazeEngine.replay(level.parsed, moves).ok) {
+                throw new MazeRejection('not-a-solution', 'the submitted path does not take Santa to the chimney', 'See lahendus ei vii jõuluvana korstnasse.');
+            }
+            const { fresh, replay, firstAt } = await this.play(game, level, incoming, transaction);
+            if (!replay.steps.length) {
+                throw new MazeRejection('no-log', 'a result without a single recorded action');
+            }
+            if (replay.ended !== 'solved') {
+                throw new MazeRejection('no-solve', replay.ended
+                    ? `the actions end the game as ${replay.ended}, not solved`
+                    : 'the actions do not end with Santa in the chimney');
+            }
+            if (replay.path !== moves) {
+                throw new MazeRejection('path-mismatch', `the submitted path (${moves.length} moves) is not the one the actions add up to (${replay.path.length} moves)`);
+            }
+            const previousBest = (await this.myResults(userId))[level.definition.id];
+            await this.save(game, fresh, {
+                moves,
+                moveCount: moves.length,
+                actions: replay.actions,
+                status: 'finished',
+                finishedAt,
+                durationMs: playedMs(game, firstAt, finishedAt),
+                endReason: 'solved',
+            }, transaction);
+            const attempt: LevelResult = { moves: moves.length, par: level.par, stars: MazeEngine.stars(moves.length, level.par) };
+            return { attempt, improved: !previousBest || moves.length < previousBest.moves };
         });
-        const attempt: LevelResult = { moves: path.length, par: level.par, stars: MazeEngine.stars(path.length, level.par) };
-        return { attempt, improved: !previousBest || path.length < previousBest.moves };
     }
 
     /**
      * Finishes a game through the hidden cheat code: recorded as finished with CHEAT_MOVES moves
-     * (timed like any game) and flagged `cheat`. `moves` keeps the path the agent had actually made, and
-     * the events say what happened up to the code. Returns the same shape as finish().
+     * (timed like any game) and flagged `cheat`. The actions must replay like any game's and end with the
+     * code actually swiped. `moves` keeps the path the agent had really made. Returns the same shape as finish().
      */
-    public async cheat(userId: number, gameId: number, code: unknown, log: EventLog = {}) {
-        if (code !== CHEAT_CODE) {
-            throw new BadRequestException('Vigane päring.');
-        }
-        const game = await this.requireGame(userId, gameId);
-        const level = this.requireLevel(game.level);
-        const previousBest = (await this.myResults(userId))[level.definition.id];
+    public async cheat(userId: number, gameId: number, log: EventLog = {}) {
         const finishedAt = new Date();
-        await this.save(game, readEvents(log.events, log.now, finishedAt.getTime()), {
-            moveCount: CHEAT_MOVES,
-            actions: Math.max(game.actions, CHEAT_MOVES),
-            status: 'finished',
-            finishedAt,
-            durationMs: finishedAt.getTime() - new Date(game.startedAt).getTime(),
-            cheat: true,
-            endReason: 'cheat',
+        const incoming = readLog(log, finishedAt.getTime());
+        return this.locked(userId, gameId, async (game, level, transaction) => {
+            const { fresh, replay, firstAt } = await this.play(game, level, incoming, transaction);
+            if (replay.ended !== 'cheat') {
+                throw new MazeRejection('no-code', 'a cheat-code finish whose actions do not end with the code');
+            }
+            const previousBest = (await this.myResults(userId))[level.definition.id];
+            await this.save(game, fresh, {
+                moves: replay.path,
+                moveCount: CHEAT_MOVES,
+                actions: Math.max(replay.actions, CHEAT_MOVES),
+                status: 'finished',
+                finishedAt,
+                durationMs: playedMs(game, firstAt, finishedAt),
+                cheat: true,
+                endReason: 'cheat',
+            }, transaction);
+            const attempt: LevelResult = { moves: CHEAT_MOVES, par: level.par, stars: MazeEngine.stars(CHEAT_MOVES, level.par) };
+            return { attempt, improved: !previousBest || CHEAT_MOVES < previousBest.moves };
         });
-        const attempt: LevelResult = { moves: CHEAT_MOVES, par: level.par, stars: MazeEngine.stars(CHEAT_MOVES, level.par) };
-        return { attempt, improved: !previousBest || CHEAT_MOVES < previousBest.moves };
     }
 
     /** The agent's best finished result per level id. */
     public async myResults(userId: number): Promise<Record<number, LevelResult>> {
-        const finished = await this.games.findAll({ where: { userId, status: 'finished', archivedAt: null }, attributes: ['level', 'moveCount'] });
+        const finished = await this.games.findAll({ where: { userId, status: 'finished', archivedAt: null, disqualifiedAt: null }, attributes: ['level', 'moveCount'] });
         const out: Record<number, LevelResult> = {};
         for (const game of finished) {
             const level = levelById(game.level);
@@ -170,12 +204,13 @@ export class MazeService {
     /**
      * One group's scoreboard. Participants see rank, agent name and best moves, never real names;
      * `detailed` (admin panel only) shows real names with agent names beside them, and adds stars, games
-     * played and finished, and the progress of agents who have not finished yet.
+     * played and finished, and the progress of agents who have not finished yet. An agent whose only
+     * finished games were disqualified is back among those who have not finished.
      */
     public async board(groupId: number, viewerId: number | null, { detailed = false } = {}): Promise<BoardView> {
         const rows = await this.games.findAll({
             where: { userId: await this.memberIds(groupId), archivedAt: null },
-            attributes: ['userId', 'level', 'status', 'moveCount', 'startedAt', 'finishedAt', 'durationMs', 'cheat', 'updatedAt'],
+            attributes: ['id', 'userId', 'level', 'status', 'moveCount', 'startedAt', 'finishedAt', 'durationMs', 'cheat', 'disqualifiedAt', 'updatedAt'],
         });
         const { best, stats } = summarizeGames(rows.map(toGameRow), starsFor);
         const ranked = rankBoard(best, LEVELS.length);
@@ -205,6 +240,7 @@ export class MazeService {
                     durationMs: row.totalDurationMs,
                     games: stats.get(row.userId)?.games ?? 0,
                     finished: stats.get(row.userId)?.finished ?? 0,
+                    disqualified: stats.get(row.userId)?.disqualified ?? 0,
                 } : {}),
             })),
             unfinished: [...stats]
@@ -213,125 +249,55 @@ export class MazeService {
                 .map(([userId, s]) => ({
                     ...who(userId),
                     me: userId === viewerId,
-                    ...(detailed ? { games: s.games, latestMoves: s.latestUnfinishedMoves } : {}),
+                    ...(detailed ? { games: s.games, latestMoves: s.latestUnfinishedMoves, disqualified: s.disqualified } : {}),
                 })),
         };
     }
 
-    /** Admin: one group's totals and most recent games (with each finished game's time). Archived games only as a count. */
-    public async adminSummary(groupId: number) {
-        const userId = await this.memberIds(groupId);
-        const [games, finished, players, recent, archived] = await Promise.all([
-            this.games.count({ where: { userId, archivedAt: null } }),
-            this.games.count({ where: { userId, status: 'finished', archivedAt: null } }),
-            this.games.count({ where: { userId, archivedAt: null }, distinct: true, col: 'userId' }),
-            this.games.findAll({ where: { userId, archivedAt: null }, order: [['updatedAt', 'DESC']], limit: 15, include: [{ model: User, attributes: ['name'] }] }),
-            this.games.count({ where: { userId, archivedAt: { [Op.ne]: null } } }),
-        ]);
-        return {
-            games,
-            finished,
-            unfinished: games - finished,
-            players,
-            archived,
-            recent: recent.map(game => ({
-                id: game.id,
-                name: game.user?.name ?? '?',
-                level: levelById(game.level)?.definition.name ?? `#${game.level}`,
-                status: game.status,
-                moves: game.moveCount,
-                actions: game.actions,
-                startedAt: game.startedAt,
-                updatedAt: game.updatedAt,
-                finishedAt: game.finishedAt,
-                durationMs: game.durationMs,
-                cheat: game.cheat,
-                endReason: game.endReason,
-                input: game.input,
-            })),
-        };
-    }
-
     /**
-     * Admin: every maze game of one group, archived ones too, each with its full event log, plus the
-     * levels and the group's participants: the raw material for a report. Holds no gift data.
+     * Runs `work` on one of the agent's open games, holding the game's row for the whole check-and-save:
+     * two saves of the same game (a timer and a closing page, say) are handled one after the other.
      */
-    public async exportData(groupId: number) {
-        const agentNames = await this.userService.agentNames(groupId);
-        const participants = await this.users.findAll({ where: { groupId }, attributes: ['id', 'name', 'isAdmin'], order: [['name', 'ASC']] });
-        const names = new Map(participants.map(user => [user.id, user.name]));
-        const games = await this.games.findAll({ where: { userId: participants.map(user => user.id) }, order: [['startedAt', 'ASC'], ['id', 'ASC']] });
-        const events = games.length
-            ? await this.events.findAll({ where: { gameId: games.map(game => game.id) }, order: [['gameId', 'ASC'], ['seq', 'ASC']], raw: true })
-            : [];
-        const byGame = new Map<number, MazeGameEvent[]>();
-        for (const event of events) {
-            byGame.set(event.gameId, [...(byGame.get(event.gameId) ?? []), event]);
-        }
-        return {
-            levels: LEVELS.map(level => ({ ...level.definition, par: level.par })),
-            participants: participants.map(user => ({ id: user.id, name: user.name, agentName: agentNames.get(user.id) ?? '', isAdmin: user.isAdmin })),
-            games: games.map(game => {
-                const level = levelById(game.level);
-                const finished = game.status === 'finished';
-                return {
-                    id: game.id,
-                    userId: game.userId,
-                    name: names.get(game.userId) ?? '?',
-                    agentName: agentNames.get(game.userId) ?? '',
-                    level: game.level,
-                    status: game.status,
-                    endReason: game.endReason,
-                    cheat: game.cheat,
-                    archivedAt: game.archivedAt,
-                    input: game.input,
-                    moves: game.moves,
-                    moveCount: game.moveCount,
-                    actions: game.actions,
-                    /** Moves taken back: every move made minus the ones still on the path. Not meaningful for cheat games. */
-                    undos: game.cheat ? null : game.actions - game.moveCount,
-                    par: level?.par ?? null,
-                    stars: finished && level ? MazeEngine.stars(game.moveCount, level.par) : null,
-                    startedAt: game.startedAt,
-                    finishedAt: game.finishedAt,
-                    durationMs: game.durationMs,
-                    lastActivityAt: game.updatedAt,
-                    events: (byGame.get(game.id) ?? []).map(event => ({
-                        seq: event.seq,
-                        type: event.type,
-                        dir: event.dir,
-                        input: event.input,
-                        reason: event.reason,
-                        ball: event.ballX === null ? null : [event.ballX, event.ballY],
-                        maze: event.mazeX === null ? null : [event.mazeX, event.mazeY],
-                        at: event.at,
-                    })),
-                };
-            }),
-        };
-    }
-
-    /**
-     * Admin: clears one group's scoreboard, e.g. after testing. The games are archived, not deleted: they
-     * stop counting anywhere but stay in the data download. Returns how many were archived.
-     */
-    public async reset(groupId: number): Promise<number> {
-        const [archived] = await this.games.update({ archivedAt: new Date() }, { where: { userId: await this.memberIds(groupId), archivedAt: null } });
-        return archived;
-    }
-
-    /**
-     * Updates the game and appends its new events in one transaction. Events already stored (a save sent
-     * twice, e.g. once more as the page closed) are skipped by their number.
-     */
-    private async save(game: MazeGame, events: MazeEventRow[], changes: Partial<MazeGame>): Promise<void> {
-        await this.games.sequelize!.transaction(async transaction => {
-            if (events.length) {
-                await this.events.bulkCreate(events.map(event => ({ ...event, gameId: game.id })), { ignoreDuplicates: true, transaction });
+    private async locked<T>(userId: number, gameId: number, work: (game: MazeGame, level: Level, transaction: Transaction) => Promise<T>): Promise<T> {
+        return this.games.sequelize!.transaction(async transaction => {
+            const game = await this.games.findByPk(gameId, { transaction, lock: transaction.LOCK.UPDATE });
+            // An archived game is gone as far as the player is concerned: their next move starts a new one.
+            if (!game || game.userId !== userId || game.archivedAt) {
+                throw new NotFoundException('Mängu ei leitud.');
             }
-            const input = steeringInput(game.input, events);
-            await game.update({ ...changes, ...(input !== game.input ? { input } : {}) }, { transaction });
+            if (game.status === 'finished') {
+                throw new ConflictException('See mäng on juba lõpetatud.');
+            }
+            return work(game, this.requireLevel(game.level), transaction);
         });
+    }
+
+    /**
+     * Plays the game through: the actions already stored, then the new ones of this save (`fresh`: the
+     * incoming actions the server does not have yet; a save may repeat ones it has). Refuses the save
+     * unless all of them, in order, are a possible game from the start of the level.
+     */
+    private async play(game: MazeGame, level: Level, incoming: MazeEventRow[], transaction: Transaction): Promise<{ fresh: MazeEventRow[]; replay: ReplayResult; firstAt: Date | null }> {
+        const stored = await this.events.findAll({ where: { gameId: game.id }, order: [['seq', 'ASC']], raw: true, transaction });
+        const next = stored.length ? stored[stored.length - 1].seq + 1 : 0;
+        const fresh = incoming.filter(event => event.seq >= next);
+        const replay = replayLog(level.parsed, [...stored, ...fresh]);
+        if (replay.problem) {
+            throw new MazeRejection(replay.problem.code, `action #${replay.problem.seq}: ${replay.problem.message}`);
+        }
+        if (replay.path.length > MAX_MOVES) {
+            throw new MazeRejection('too-long', `a path of more than ${MAX_MOVES} moves`);
+        }
+        return { fresh, replay, firstAt: (stored[0] ?? fresh[0])?.at ?? null };
+    }
+
+    /** Updates the game and appends its new events, inside the save's transaction. */
+    private async save(game: MazeGame, events: MazeEventRow[], changes: Partial<MazeGame>, transaction: Transaction): Promise<void> {
+        if (events.length) {
+            await this.events.bulkCreate(events.map(event => ({ ...event, gameId: game.id })), { transaction });
+        }
+        const input = steeringInput(game.input, events);
+        await game.update({ ...changes, ...(input !== game.input ? { input } : {}) }, { transaction });
     }
 
     private async memberIds(groupId: number): Promise<number[]> {
@@ -346,18 +312,6 @@ export class MazeService {
         return level;
     }
 
-    private async requireGame(userId: number, gameId: number): Promise<MazeGame> {
-        const game = await this.games.findByPk(gameId);
-        // An archived game is gone as far as the player is concerned: their next move starts a new one.
-        if (!game || game.userId !== userId || game.archivedAt) {
-            throw new NotFoundException('Mängu ei leitud.');
-        }
-        if (game.status === 'finished') {
-            throw new ConflictException('See mäng on juba lõpetatud.');
-        }
-        return game;
-    }
-
     private async names(ids: number[]): Promise<Map<number, string>> {
         if (!ids.length) return new Map();
         const users = await this.users.findAll({ where: { id: ids }, attributes: ['id', 'name'] });
@@ -365,8 +319,9 @@ export class MazeService {
     }
 }
 
-function toGameRow(game: MazeGame): GameRow {
+export function toGameRow(game: MazeGame): GameRow {
     return {
+        id: game.id,
         userId: game.userId,
         level: game.level,
         status: game.status,
@@ -375,24 +330,31 @@ function toGameRow(game: MazeGame): GameRow {
         finishedAt: game.finishedAt,
         durationMs: game.durationMs,
         cheat: game.cheat,
+        disqualified: !!game.disqualifiedAt,
         updatedAt: game.updatedAt,
     };
 }
 
-function starsFor(levelId: number, moves: number): number | null {
+export function starsFor(levelId: number, moves: number): number | null {
     const level = levelById(levelId);
     return level ? MazeEngine.stars(moves, level.par) : null;
 }
 
-function readMoves(moves: unknown, allowEmpty: boolean): string {
-    if (typeof moves !== 'string' || moves.length > MAX_MOVES || !(allowEmpty ? /^[UDLR]*$/ : /^[UDLR]+$/).test(moves)) {
-        throw new BadRequestException('Vigased käigud.');
+/** The actions of one save; a malformed log refuses the save. */
+function readLog(log: EventLog, serverNow: number): MazeEventRow[] {
+    try {
+        return readEvents(log?.events, log?.now, serverNow);
+    } catch (err) {
+        if (err instanceof MazeEventError) throw new MazeRejection('bad-event', err.message);
+        throw err;
     }
-    return moves;
 }
 
-/** The client's count of all moves made; never below what is stored or the current path length. */
-function readActions(actions: unknown, stored: number, pathLength: number): number {
-    const value = typeof actions === 'number' && Number.isSafeInteger(actions) ? Math.min(Math.max(actions, 0), MAX_ACTIONS) : 0;
-    return Math.max(value, stored, pathLength);
+/**
+ * How long a game took: from when it reached the server to `finishedAt`, or from its first recorded
+ * action when that came earlier, so playing with the network held back does not shorten the time.
+ */
+function playedMs(game: MazeGame, firstAt: Date | null, finishedAt: Date): number {
+    const startedAt = Math.min(new Date(game.startedAt).getTime(), firstAt?.getTime() ?? Infinity);
+    return Math.max(0, finishedAt.getTime() - startedAt);
 }

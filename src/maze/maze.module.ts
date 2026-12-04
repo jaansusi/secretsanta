@@ -7,11 +7,12 @@ import { MazeGame } from './entities/maze-game.entity';
 import { MazeGameEvent } from './entities/maze-game-event.entity';
 import { MazeController } from './maze.controller';
 import { MazeService } from './maze.service';
+import { MazeAdminService } from './maze-admin.service';
 
 @Module({
     imports: [SequelizeModule.forFeature([MazeGame, MazeGameEvent, User]), AnalyticsModule, UserModule],
     controllers: [MazeController],
-    providers: [MazeService],
-    exports: [MazeService],
+    providers: [MazeService, MazeAdminService],
+    exports: [MazeService, MazeAdminService],
 })
 export class MazeModule { }

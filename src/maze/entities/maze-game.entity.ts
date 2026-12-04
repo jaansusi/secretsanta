@@ -32,7 +32,10 @@ export class MazeGame extends Model {
     @Column({ allowNull: false })
     level: number;
 
-    /** The current path from the start ("UDLR…"), always replayable; undone moves are not in it. */
+    /**
+     * The current path from the start ("UDLR…"), always replayable; undone moves are not in it. It is what
+     * the game's recorded actions add up to (see maze-replay.ts), not something the browser sets.
+     */
     @Column({ type: DataType.TEXT, allowNull: false, defaultValue: '' })
     moves: string;
 
@@ -53,7 +56,10 @@ export class MazeGame extends Model {
     @Column({ type: DataType.DATE })
     finishedAt: Date | null;
 
-    /** Server-measured time from the first move to reaching the door: the tiebreaker for equal moves. */
+    /**
+     * Time from the first move to reaching the door, measured by the server (from the first recorded
+     * action, if that came before the game reached the server): the tiebreaker for equal moves.
+     */
     @Column({ type: DataType.INTEGER })
     durationMs: number | null;
 
@@ -78,6 +84,17 @@ export class MazeGame extends Model {
      */
     @Column({ type: DataType.DATE })
     archivedAt: Date | null;
+
+    /**
+     * Set by the organiser to take a finished game off the scoreboard (suspected cheating). The game is
+     * kept in full and can be reinstated: it stops being anyone's result, nothing else.
+     */
+    @Column({ type: DataType.DATE })
+    disqualifiedAt: Date | null;
+
+    /** The organiser's note on why. */
+    @Column({ type: DataType.TEXT })
+    disqualifiedNote: string | null;
 
     /** Everything that happened in the game, in order. */
     @HasMany(() => MazeGameEvent, { foreignKey: 'gameId' })
