@@ -12,7 +12,7 @@ import { AnalyticsService } from 'src/analytics/analytics.service';
 import { AuditActor, AuditService } from 'src/audit/audit.service';
 import { EncryptionService, EncryptionStrategy } from 'src/encryption/encryption.service';
 import { UserService } from 'src/user/user.service';
-import { DrawService } from './draw.service';
+import { DrawPlan, DrawService } from './draw.service';
 import { readBoolean, readOptionalId, readString } from './api/input';
 import { MAX_AGENT_NAME_LENGTH } from 'src/user/agent-names';
 
@@ -206,52 +206,59 @@ export class ParticipantsService {
         return { participant: await this.detail(groupId, id), warnings };
     }
 
-    public async remove(actor: AuditActor, groupId: number, id: number) {
+    /**
+     * What deleting them would do to the draw, for the admin to approve before anything changes
+     * (see DrawService.withdrawProposal). With `reveal`, who gives to whom is shown, and the look is logged.
+     */
+    public async deletePreview(actor: AuditActor, groupId: number, id: number, body: any) {
+        const user = await this.require(groupId, id);
+        const reveal = readBoolean(body, 'reveal') ?? false;
+        const { openedAt, opened } = await this.openedMissions(groupId);
+        const proposal = await this.drawService.withdrawProposal(groupId, id, opened);
+        if (reveal && proposal.involved) {
+            await this.logChangesViewed(actor, groupId, id, `Looked at who would give to whom after deleting ${user.name}`);
+        }
+        return { involved: proposal.involved, ...describeProposal(proposal, openedAt, reveal) };
+    }
+
+    /**
+     * Deletes them. When they are in the draw, `plan` and `fingerprint` from deletePreview say which change to
+     * the draw the admin approved; without them nothing is deleted.
+     */
+    public async remove(actor: AuditActor, groupId: number, id: number, body: any) {
         const user = await this.require(groupId, id);
         if (user.id === actor.id) {
             throw new BadRequestException('You cannot delete yourself.');
         }
-        const activity = user.giftingTo
-            ? await this.analyticsService.participantActivity(groupId, await this.drawService.currentSeasonStart(groupId))
-            : new Map();
-        const openedAt = (userId: number) => activity.get(userId)?.firstReveal ?? null;
-        const opened = new Set([...activity.keys()].filter(userId => openedAt(userId)));
-        const warnings: string[] = [];
+        const planKey = readString(body, 'plan', { max: 50 }) ?? null;
+        const expected = readString(body, 'fingerprint', { max: 50 }) ?? null;
+        const { openedAt, opened } = await this.openedMissions(groupId);
 
-        // Their Santa takes over their recipient (see DrawService.withdraw). When the draw cannot be mended,
-        // they are still deleted and the admin is told to run the draw again, as before.
         const withdrawn = await this.sequelize.transaction(async transaction => {
-            let result: Awaited<ReturnType<DrawService['withdraw']>> = null;
-            if (user.giftingTo) {
-                try {
-                    result = await this.drawService.withdraw(groupId, id, opened, transaction);
-                } catch (err) {
-                    if (!(err instanceof BadRequestException)) throw err;
-                    warnings.push(`${user.name} was deleted, but the draw could not be mended: ${err.message}`);
-                }
-            }
+            const result = await this.drawService.withdraw(groupId, id, planKey, expected, opened, transaction);
             await this.userRepository.update({ lastYearGiftingToId: null }, { where: { lastYearGiftingToId: id }, transaction });
             await Dossier.destroy({ where: { userId: id }, transaction });
             await this.userRepository.destroy({ where: { id, groupId }, transaction });
             return result;
         });
-        const changed = withdrawn?.changed ?? [];
+        const plan = withdrawn?.plan;
+        const changed = plan ? [...plan.changes.keys()] : [];
         await this.auditService.log(actor, {
             groupId,
             action: 'participant.delete',
             entityType: 'participant',
             entityId: id,
-            summary: withdrawn
-                ? `Deleted ${user.name} and took them out of the draw (${changed.length} Santa${changed.length === 1 ? '' : 's'} got a new recipient)`
-                : `Deleted ${user.name}`,
-            details: { email: user.email, ...(withdrawn && { changedIds: changed.map(santa => santa.id), keepsOneChain: withdrawn.keepsOneChain }) },
+            summary: !plan ? `Deleted ${user.name}`
+                : plan.kind === 'none' ? `Deleted ${user.name} without changing anyone else in the draw`
+                    : `Deleted ${user.name} and took them out of the draw (${changed.length} Santa${changed.length === 1 ? '' : 's'} got a new recipient)`,
+            details: { email: user.email, ...(plan && { kind: plan.kind, changedIds: changed.map(santa => santa.id), problems: plan.problems.length }) },
         });
         return {
-            warnings,
-            draw: withdrawn && {
-                affected: changed.map(santa => ({ id: santa.id, name: santa.name, openedAt: openedAt(santa.id) }))
-                    .sort((a, b) => Number(!b.openedAt) - Number(!a.openedAt) || a.name.localeCompare(b.name)),
-                keepsOneChain: withdrawn.keepsOneChain,
+            draw: plan && {
+                kind: plan.kind,
+                affected: sortAffected(changed.map(santa => ({ id: santa.id, name: santa.name, openedAt: openedAt(santa.id) }))),
+                keepsOneChain: plan.keepsOneChain,
+                problems: plan.problems.length,
             },
         };
     }
@@ -324,32 +331,68 @@ export class ParticipantsService {
         return { participant: await this.detail(groupId, id), warnings };
     }
 
-    /** Who this participant can be set to give to (see DrawService.reassign). */
+    /** Who this participant can be set to give to, with which rule each choice would break. */
     public async assignOptions(groupId: number, id: number) {
-        return { recipients: await this.drawService.reassignOptions(groupId, id) };
+        const user = await this.require(groupId, id);
+        return { inDraw: !!user.giftingTo, recipients: await this.drawService.reassignOptions(groupId, id) };
     }
 
     /**
-     * Sets who this participant gives to in the existing draw. Returns everyone whose recipient changed (their
-     * new recipients stay hidden), with when they first opened their mission: those have to be told.
+     * Every way to make this participant give to `recipientId`, for the admin to approve before anything changes
+     * (see DrawService.reassignProposal). With `reveal`, who gives to whom is shown, and the look is logged.
+     */
+    public async assignPreview(actor: AuditActor, groupId: number, id: number, body: any) {
+        const recipientId = readOptionalId(body, 'recipientId');
+        if (!recipientId) {
+            throw new BadRequestException('Choose who they give to');
+        }
+        const reveal = readBoolean(body, 'reveal') ?? false;
+        const { openedAt, opened } = await this.openedMissions(groupId);
+        const proposal = await this.drawService.reassignProposal(groupId, id, recipientId, opened);
+        if (reveal) {
+            await this.logChangesViewed(actor, groupId, id, `Looked at who would give to whom if ${proposal.santa.name} gave to someone else`);
+        }
+        return {
+            santa: { id: proposal.santa.id, name: proposal.santa.name, openedAt: openedAt(proposal.santa.id), inDraw: !!proposal.santa.giftingTo },
+            recipient: { id: proposal.recipient.id, name: proposal.recipient.name },
+            ...describeProposal(proposal, openedAt, reveal, proposal.santa.id),
+        };
+    }
+
+    /**
+     * Sets who this participant gives to with the plan the admin approved in assignPreview (`plan`, `fingerprint`).
+     * Returns everyone whose recipient changed (their new recipients stay hidden), with when they first opened
+     * their mission: those have to be told.
      */
     public async assignRecipient(actor: AuditActor, groupId: number, id: number, body: any) {
         const recipientId = readOptionalId(body, 'recipientId');
         if (!recipientId) {
             throw new BadRequestException('Choose who they give to');
         }
-        const activity = await this.analyticsService.participantActivity(groupId, await this.drawService.currentSeasonStart(groupId));
-        const openedAt = (userId: number) => activity.get(userId)?.firstReveal ?? null;
-        const opened = new Set([...activity.keys()].filter(userId => openedAt(userId)));
-        const { santa, recipient, changed, kind } = await this.drawService.reassign(actor, groupId, id, recipientId, opened);
+        const planKey = readString(body, 'plan', { max: 50 }) ?? null;
+        const expected = readString(body, 'fingerprint', { max: 50 }) ?? null;
+        const { openedAt, opened } = await this.openedMissions(groupId);
+        const { santa, recipient, changed, plan } = await this.drawService.reassign(actor, groupId, id, recipientId, planKey, expected, opened);
         return {
             participant: await this.detail(groupId, id),
             recipient: { id: recipient.id, name: recipient.name },
             santaOpenedAt: openedAt(santa.id),
-            affected: changed.map(user => ({ id: user.id, name: user.name, openedAt: openedAt(user.id) }))
-                .sort((a, b) => Number(!b.openedAt) - Number(!a.openedAt) || a.name.localeCompare(b.name)),
-            keepsOneChain: kind === 'move',
+            affected: sortAffected(changed.map(user => ({ id: user.id, name: user.name, openedAt: openedAt(user.id) }))),
+            kind: plan.kind,
+            keepsOneChain: plan.keepsOneChain,
+            problems: plan.problems.length,
         };
+    }
+
+    /** When each participant first opened their mission this season. */
+    private async openedMissions(groupId: number) {
+        const activity = await this.analyticsService.participantActivity(groupId, await this.drawService.currentSeasonStart(groupId));
+        const openedAt = (userId: number) => activity.get(userId)?.firstReveal ?? null;
+        return { openedAt, opened: new Set([...activity.keys()].filter(userId => openedAt(userId))) };
+    }
+
+    private logChangesViewed(actor: AuditActor, groupId: number, id: number, summary: string) {
+        return this.auditService.log(actor, { groupId, action: 'draw.changes_viewed', entityType: 'participant', entityId: id, summary });
     }
 
     /** A participant of this group; one of another group is "not found", never revealed. */
@@ -413,6 +456,40 @@ export class ParticipantsService {
         }
         return input;
     }
+}
+
+/**
+ * A proposal for the admin's screen. Who gives to whom stays out unless `reveal`; the one link the admin chose
+ * themselves (`chosenGiverId`) is always shown, since it gives nothing away.
+ */
+function describeProposal(
+    proposal: { fingerprint: string; notice: string | null; links: Map<number, User | null>; plans: DrawPlan[] },
+    openedAt: (userId: number) => string | Date | null, reveal: boolean, chosenGiverId?: number,
+) {
+    return {
+        fingerprint: proposal.fingerprint,
+        notice: proposal.notice,
+        revealed: reveal,
+        plans: proposal.plans.map(plan => ({
+            key: plan.key,
+            kind: plan.kind,
+            keepsOneChain: plan.keepsOneChain,
+            problems: plan.problems.map(problem => (reveal ? problem.text : problem.hidden)),
+            changes: [...plan.changes].map(([giver, to]) => ({
+                id: giver.id,
+                name: giver.name,
+                openedAt: openedAt(giver.id),
+                inDraw: !!giver.giftingTo,
+                from: reveal ? proposal.links.get(giver.id)?.name ?? (giver.giftingTo ? 'an unknown person' : null) : undefined,
+                to: reveal || giver.id === chosenGiverId ? to.name : undefined,
+            })),
+        })),
+    };
+}
+
+/** People who opened their mission first: they are the ones to tell. */
+function sortAffected<T extends { name: string; openedAt: unknown }>(people: T[]): T[] {
+    return people.sort((a, b) => Number(!b.openedAt) - Number(!a.openedAt) || a.name.localeCompare(b.name));
 }
 
 function countFacts(facts: string | null | undefined): number {

@@ -1,7 +1,5 @@
-import { html, on } from '../lib/dom.js';
+import { html } from '../lib/dom.js';
 import { fmtDateTime, relTime } from '../lib/format.js';
-import { api } from '../lib/api.js';
-import { infoDialog, toast, copyText } from '../lib/ui.js';
 
 /** Icons for site events and admin actions in feeds. */
 const EVENT_ICONS = {
@@ -85,58 +83,4 @@ export function missionBadge(participant, drawn) {
 export function dayLabel(day, long = false) {
     const date = new Date(day + 'T00:00:00');
     return date.toLocaleDateString('en-GB', long ? { weekday: 'short', day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short' });
-}
-
-/** Shown in the delete confirmation: what deleting does to the draw. */
-export function deleteDrawNote(participant) {
-    return participant.hasAssignment
-        ? html`<strong>They are in the current draw:</strong> whoever gives to ${participant.name} takes over ${participant.name}'s recipient, and nobody else changes.`
-        : '';
-}
-
-/**
- * After deleting someone who was in the draw: whose recipient changed (kept hidden), and who of them has to be
- * told because they had already opened their mission. Nothing is shown when nobody needs to act.
- */
-export function showWithdrawResult(name, draw) {
-    if (!draw) return;
-    const toTell = draw.affected.filter(p => p.openedAt);
-    if (!toTell.length) {
-        toast(`${name} is out of the draw. Their Santa had not opened their mission yet, so there is nobody to tell.`);
-        return;
-    }
-    infoDialog({
-        title: `${name} is out of the draw`,
-        body: html`
-            <p>${draw.affected.length === 1
-                ? `The Santa who gave to ${name} now gives to ${name}'s recipient instead.`
-                : `The Santa who gave to ${name} could not take over ${name}'s recipient (family or last-year rules), so two Santas got a new recipient.`}
-                Everyone else is unchanged.</p>
-            <div class="callout callout-warn"><i class="bi bi-exclamation-triangle"></i><span>${toTell.length === 1 ? '1 person had' : `${toTell.length} people had`} already opened their mission and saw their old recipient. Let them know to open their link again.</span></div>
-            <ul class="list" style="margin:12px -18px">
-                ${draw.affected.map(p => html`<li>
-                    <div class="grow">
-                        <div class="title"><a href="/admin/participants/${p.id}">${p.name}</a></div>
-                        <div class="meta">New recipient (kept hidden)</div>
-                    </div>
-                    ${p.openedAt
-                        ? html`<span class="badge badge-warn" title="Opened ${fmtDateTime(p.openedAt)}"><i class="bi bi-envelope-open"></i>Opened their mission · tell them</span>`
-                        : html`<span class="badge badge-good"><i class="bi bi-envelope"></i>Not opened yet</span>`}
-                    <button type="button" class="btn btn-sm" data-copy-link="${p.id}" title="Copy their personal link. It did not change."><i class="bi bi-link-45deg"></i>Copy link</button>
-                </li>`)}
-            </ul>
-            <p class="muted">Personal links did not change: the same link now shows the new recipient.
-                ${draw.keepsOneChain ? '' : 'The draw now runs as two separate loops, which is fine: everyone still gives and gets one gift.'}</p>`,
-        onOpen: dialog => {
-            on(dialog, 'click', 'a[href]', () => dialog.close());
-            on(dialog, 'click', '[data-copy-link]', async (e, button) => {
-                try {
-                    const { url } = await api(`/participants/${button.dataset.copyLink}/link`);
-                    if (url) await copyText(url, 'Personal link copied');
-                } catch (err) {
-                    toast(err.message, 'error');
-                }
-            });
-        },
-    });
 }

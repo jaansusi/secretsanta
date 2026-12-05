@@ -190,14 +190,34 @@ describe('DrawService: choosing a recipient by hand', () => {
         Object.assign(santa, encryption.reencryptGiftingTo({ ...santa, decryptionCode: santa.decryptionCode || `code-${id}` } as any, recipient.name));
     });
     const people = (n: number) => Array.from({ length: n }, (_, i) => ({ id: i + 1, name: `P${i + 1}` }));
+    /** Previews, then applies the given option (by default the first, recommended one), as the admin page does. */
+    const approve = async (service: DrawService, santaId: number, recipientId: number, opened = new Set<number>(), key?: string) => {
+        const proposal = await service.reassignProposal(GROUP, santaId, recipientId, opened);
+        return service.reassign(actor, GROUP, santaId, recipientId, key ?? proposal.plans[0].key, proposal.fingerprint, opened);
+    };
+    const keys = async (service: DrawService, santaId: number, recipientId: number, opened = new Set<number>()) =>
+        (await service.reassignProposal(GROUP, santaId, recipientId, opened)).plans.map(plan => plan.key);
+
+    it('changes nobody before the admin approves one of the options', async () => {
+        const { service, users, encryption } = setup(people(5));
+        draw(users, encryption, [1, 2, 3, 4, 5]);
+        const before = users.map(u => ({ ...u }));
+        const proposal = await service.reassignProposal(GROUP, 1, 4, new Set());
+        expect(proposal.plans.map(plan => plan.key)).toEqual(['move', 'swap', 'only']);
+        expect(users).toEqual(before);
+        await expect(service.reassign(actor, GROUP, 1, 4, null, null, new Set())).rejects.toThrow('approve one first');
+        expect(users).toEqual(before);
+    });
 
     it('moves the chosen recipient next to them, keeping one chain and everyone\'s link', async () => {
         const { service, users, encryption, audit } = setup(people(5));
         draw(users, encryption, [1, 2, 3, 4, 5]);
         const codes = users.map(u => u.decryptionCode);
         // 1 -> 4: 4 leaves its place (3 -> 5) and goes between 1 and 2.
-        const { changed, kind } = await service.reassign(actor, GROUP, 1, 4, new Set());
-        expect(kind).toBe('move');
+        const proposal = await service.reassignProposal(GROUP, 1, 4, new Set());
+        expect(proposal.plans[0]).toMatchObject({ kind: 'move', keepsOneChain: true, problems: [] });
+        const { changed, plan } = await service.reassign(actor, GROUP, 1, 4, 'move', proposal.fingerprint, new Set());
+        expect(plan.kind).toBe('move');
         expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 4, 4: 2, 2: 3, 3: 5, 5: 1 });
         expect(changed.map(u => u.id).sort()).toEqual([3, 4]);
         expect(users.map(u => u.decryptionCode)).toEqual(codes);
@@ -207,51 +227,96 @@ describe('DrawService: choosing a recipient by hand', () => {
         expect(audit.log).toHaveBeenCalledWith(actor, expect.objectContaining({ action: 'draw.reassign', entityId: 1, summary: expect.stringMatching(/^Set P1 to give to \|\|P4\|\| /) }));
     });
 
-    it('swaps instead when the moved person already opened their mission', async () => {
+    it('recommends the swap when the moved person already opened their mission', async () => {
         const { service, users, encryption } = setup(people(5));
         draw(users, encryption, [1, 2, 3, 4, 5]);
-        const { changed, kind } = await service.reassign(actor, GROUP, 1, 4, new Set([4]));
-        expect(kind).toBe('swap');
+        expect(await keys(service, 1, 4, new Set([4]))).toEqual(['swap', 'move', 'only']);
+        const { changed, plan } = await approve(service, 1, 4, new Set([4]));
+        expect(plan).toMatchObject({ kind: 'swap', keepsOneChain: false });
         expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 4, 3: 2, 2: 3, 4: 5, 5: 1 });
         expect(changed.map(u => u.id)).toEqual([3]);
         expect((await service.status(GROUP)).state).toBe('valid');
     });
 
-    it('swaps when moving would break the family rule for someone else', async () => {
+    it('leaves out the move when it would break the family rule for someone else', async () => {
         // 1 -> 2 -> 3 -> 4 -> 5 -> 1. Moving 4 next to 1 needs 3 -> 5, but they are family.
         const { service, users, encryption } = setup([
             { id: 1, name: 'P1' }, { id: 2, name: 'P2' }, { id: 3, name: 'P3', familyId: 9 }, { id: 4, name: 'P4' }, { id: 5, name: 'P5', familyId: 9 },
         ]);
         draw(users, encryption, [1, 2, 3, 4, 5]);
-        await service.reassign(actor, GROUP, 1, 4, new Set());
+        expect(await keys(service, 1, 4)).toEqual(['swap', 'only']);
+        await approve(service, 1, 4);
         expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 4, 3: 2, 2: 3, 4: 5, 5: 1 });
     });
 
-    it('refuses when no re-wiring follows the rules, and leaves the draw alone', async () => {
-        // 1 -> 2 -> 3 -> 4 -> 1. 1 -> 3 needs 2 -> 4 (family) or 2 -> 2 (themselves).
+    it('changes only them when asked, even if that breaks the draw, and says what breaks', async () => {
+        // 1 -> 2 -> 3 -> 4 -> 1. 1 -> 3 needs 2 -> 4 (family) or 2 -> 2 (themselves), so only by hand.
         const { service, users, encryption } = setup([
             { id: 1, name: 'Ann' }, { id: 2, name: 'Ben', familyId: 9 }, { id: 3, name: 'Cat' }, { id: 4, name: 'Dan', familyId: 9 },
         ]);
         draw(users, encryption, [1, 2, 3, 4]);
-        const before = chain(users, encryption);
-        const cat = (await service.reassignOptions(GROUP, 1)).find(o => o.name === 'Cat')!;
-        expect(cat.blocked).toBe('does not fit without breaking the rules for others');
-        await expect(service.reassign(actor, GROUP, 1, 3, new Set())).rejects.toThrow('does not fit');
-        expect(chain(users, encryption)).toEqual(before);
+        const proposal = await service.reassignProposal(GROUP, 1, 3, new Set());
+        expect(proposal.notice).toContain('does not fit');
+        expect(proposal.plans.map(plan => plan.key)).toEqual(['only']);
+        expect(proposal.plans[0].problems.map(p => p.text)).toEqual(['Ben would get no gift', 'Cat would get 2 gifts']);
+        expect(proposal.plans[0].problems.map(p => p.hidden)).toEqual(['Someone would get no gift', 'Cat would get 2 gifts']);
+
+        const { changed } = await service.reassign(actor, GROUP, 1, 3, 'only', proposal.fingerprint, new Set());
+        expect(changed).toEqual([]);
+        expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 3, 2: 3, 3: 4, 4: 1 });
+        expect((await service.status(GROUP)).state).toBe('invalid');
     });
 
-    it('rejects their family, last year\'s recipient, their current recipient and people outside the draw', async () => {
+    it('lets people be moved around by hand on a broken draw until it is whole again', async () => {
+        const { service, users, encryption } = setup(people(4));
+        draw(users, encryption, [1, 2, 3, 4]);
+        await approve(service, 1, 3, new Set(), 'only');
+        const broken = await service.reassignProposal(GROUP, 3, 2, new Set());
+        expect(broken.notice).toContain('problems');
+        expect(broken.plans.map(plan => plan.key)).toEqual(['only']);
+        await approve(service, 3, 2);
+        await approve(service, 2, 4);
+        expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 3, 3: 2, 2: 4, 4: 1 });
+        expect((await service.status(GROUP)).state).toBe('valid');
+    });
+
+    it('lets their family or last year\'s recipient be chosen by hand only, and flags it', async () => {
         const { service, users, encryption } = setup([
             { id: 1, name: 'Ann', familyId: 1, lastYearGiftingToId: 4 }, { id: 2, name: 'Ben', familyId: 1 },
             { id: 3, name: 'Cat' }, { id: 4, name: 'Dan' }, { id: 5, name: 'Eve' }, { id: 6, name: 'Liz' },
         ]);
         draw(users, encryption, [1, 3, 2, 5, 4]);
-        const options = Object.fromEntries((await service.reassignOptions(GROUP, 1)).map(o => [o.name, o.blocked]));
+        const options = Object.fromEntries((await service.reassignOptions(GROUP, 1)).map(o => [o.name, o.note]));
         expect(options).toEqual({ Ben: 'same family', Cat: null, Dan: "last year's recipient", Eve: null, Liz: 'not in the draw' });
-        await expect(service.reassign(actor, GROUP, 1, 2, new Set())).rejects.toThrow('cannot give to Ben');
-        await expect(service.reassign(actor, GROUP, 1, 3, new Set())).rejects.toThrow('already gives to Cat');
-        await expect(service.reassign(actor, GROUP, 1, 6, new Set())).rejects.toThrow('not in the draw');
-        await expect(service.reassignOptions(GROUP, 6)).rejects.toThrow('not in the draw');
+        await expect(service.reassignProposal(GROUP, 1, 3, new Set())).rejects.toThrow('already gives to Cat');
+
+        const family = await service.reassignProposal(GROUP, 1, 2, new Set());
+        expect(family.plans.map(plan => plan.key)).toEqual(['only']);
+        expect(family.plans[0].problems[0].text).toBe('Ann would give to Ben, in their own family');
+        await service.reassign(actor, GROUP, 1, 2, 'only', family.fingerprint, new Set());
+        expect(chain(users, encryption).get(1)).toBe(2);
+        expect((await service.status(GROUP)).checks.find(c => c.key === 'no_family')!.status).toBe('fail');
+    });
+
+    it('gives someone outside the draw a recipient and a new link by hand', async () => {
+        const { service, users, encryption } = setup(people(4));
+        draw(users, encryption, [1, 2, 3]);
+        expect((await service.reassignProposal(GROUP, 1, 4, new Set())).plans.map(plan => plan.key)).toEqual(['only']);
+        const proposal = await service.reassignProposal(GROUP, 4, 1, new Set());
+        expect(proposal.notice).toContain('not in the draw yet');
+        await service.reassign(actor, GROUP, 4, 1, 'only', proposal.fingerprint, new Set());
+        expect(chain(users, encryption).get(4)).toBe(1);
+        expect(users[3].decryptionCode).toMatch(/.{20,}/);
+    });
+
+    it('refuses an approval made on a draw that has changed since', async () => {
+        const { service, users, encryption } = setup(people(5));
+        draw(users, encryption, [1, 2, 3, 4, 5]);
+        const proposal = await service.reassignProposal(GROUP, 1, 4, new Set());
+        draw(users, encryption, [1, 3, 2, 4, 5]);
+        const before = users.map(u => ({ ...u }));
+        await expect(service.reassign(actor, GROUP, 1, 4, 'move', proposal.fingerprint, new Set())).rejects.toThrow('changed since you reviewed');
+        expect(users).toEqual(before);
     });
 });
 
@@ -301,7 +366,7 @@ describe('EncryptionService', () => {
 describe('DrawService: taking a dropout out of the draw', () => {
     const chain = (users: FakeUser[], encryption: EncryptionService) => {
         const byName = new Map(users.map(u => [u.name, u]));
-        return new Map(users.filter(u => u.giftingTo).map(u => [u.id, byName.get(encryption.decryptGiftingTo(u as any))!.id]));
+        return new Map(users.filter(u => u.giftingTo).map(u => [u.id, byName.get(encryption.decryptGiftingTo(u as any))?.id ?? -1]));
     };
     /** Writes fixed loops, e.g. [[1, 2, 3]] means 1 -> 2 -> 3 -> 1. */
     const draw = (users: FakeUser[], encryption: EncryptionService, ...loops: number[][]) => loops.forEach(order => order.forEach((id, i) => {
@@ -310,20 +375,23 @@ describe('DrawService: taking a dropout out of the draw', () => {
         Object.assign(santa, encryption.reencryptGiftingTo({ ...santa, decryptionCode: santa.decryptionCode || `code-${id}` } as any, recipient.name));
     }));
     const transaction = { LOCK: { UPDATE: 'UPDATE' } } as any;
-    /** Withdraws, then deletes them like ParticipantsService.remove does. */
-    const withdraw = async (service: DrawService, users: FakeUser[], id: number, opened = new Set<number>()) => {
-        const result = await service.withdraw(GROUP, id, opened, transaction);
+    /** Previews, withdraws with the given option (by default the first), then deletes them like ParticipantsService.remove. */
+    const withdraw = async (service: DrawService, users: FakeUser[], id: number, opened = new Set<number>(), key?: string) => {
+        const proposal = await service.withdrawProposal(GROUP, id, opened);
+        const result = await service.withdraw(GROUP, id, key ?? proposal.plans[0].key, proposal.fingerprint, opened, transaction);
         users.splice(users.findIndex(u => u.id === id), 1);
         return result;
     };
+    const changedIds = (result: Awaited<ReturnType<DrawService['withdraw']>>) => [...result!.plan.changes.keys()].map(u => u.id);
 
     it('hands their recipient to their Santa and leaves everyone else, and every link, as it was', async () => {
         const { service, users, encryption } = setup([{ id: 1, name: 'Ann' }, { id: 2, name: 'Ben' }, { id: 3, name: 'Cat' }, { id: 4, name: 'Dan' }, { id: 5, name: 'Eve' }]);
         draw(users, encryption, [1, 2, 3, 4, 5]);
         const codes = new Map(users.map(u => [u.id, u.decryptionCode]));
+        expect((await service.withdrawProposal(GROUP, 3, new Set())).plans.map(plan => plan.key)).toEqual(['takeover', 'none']);
         const result = await withdraw(service, users, 3);
-        expect(result!.changed.map(u => u.id)).toEqual([2]);
-        expect(result!.keepsOneChain).toBe(true);
+        expect(changedIds(result)).toEqual([2]);
+        expect(result!.plan.keepsOneChain).toBe(true);
         expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 2, 2: 4, 4: 5, 5: 1 });
         for (const u of users) expect(u.decryptionCode).toBe(codes.get(u.id));
         const status = await service.status(GROUP);
@@ -331,17 +399,30 @@ describe('DrawService: taking a dropout out of the draw', () => {
         expect(status.checks.find(c => c.key === 'single_chain')!.status).toBe('pass');
     });
 
-    it('swaps with another Santa when their own Santa may not take over, preferring one who has not opened', async () => {
+    it('changes nobody until a change is approved', async () => {
+        const { service, users, encryption } = setup([{ id: 1, name: 'Ann' }, { id: 2, name: 'Ben' }, { id: 3, name: 'Cat' }]);
+        draw(users, encryption, [1, 2, 3]);
+        const before = users.map(u => ({ ...u }));
+        await expect(service.withdraw(GROUP, 2, null, null, new Set(), transaction)).rejects.toThrow('approve one first');
+        expect(users).toEqual(before);
+    });
+
+    it('offers swaps with other Santas when their own may not take over, the one who has not opened first', async () => {
         // 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 1. Dropping 2 would make 1 give to 3, but they are family.
         const { service, users, encryption } = setup([
             { id: 1, name: 'P1', familyId: 9 }, { id: 2, name: 'P2' }, { id: 3, name: 'P3', familyId: 9 },
             { id: 4, name: 'P4' }, { id: 5, name: 'P5' }, { id: 6, name: 'P6' },
         ]);
         draw(users, encryption, [1, 2, 3, 4, 5, 6]);
+        const opened = new Set([1, 3, 4, 6]);
+        const keys = (await service.withdrawProposal(GROUP, 2, opened)).plans.map(plan => plan.key);
+        // The takeover breaks the family rule, so it comes after the swaps; deleting without changes is last.
+        expect(keys[0]).toBe('swap:5');
+        expect(keys.slice(-2)).toEqual(['takeover', 'none']);
         // Everyone but 5 opened: 1 takes 5's recipient (6) and 5 gives to 3.
-        const result = await withdraw(service, users, 2, new Set([1, 3, 4, 6]));
-        expect(result!.changed.map(u => u.id)).toEqual([1, 5]);
-        expect(result!.keepsOneChain).toBe(false);
+        const result = await withdraw(service, users, 2, opened);
+        expect(changedIds(result)).toEqual([1, 5]);
+        expect(result!.plan.keepsOneChain).toBe(false);
         expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: 6, 6: 1, 5: 3, 3: 4, 4: 5 });
         expect((await service.status(GROUP)).state).toBe('valid');
     });
@@ -350,8 +431,8 @@ describe('DrawService: taking a dropout out of the draw', () => {
         const { service, users, encryption } = setup(Array.from({ length: 5 }, (_, i) => ({ id: i + 1, name: `P${i + 1}` })));
         draw(users, encryption, [1, 2], [3, 4, 5]);
         const result = await withdraw(service, users, 2);
-        expect(result!.changed.map(u => u.id)[0]).toBe(1);
-        expect(result!.changed).toHaveLength(2);
+        expect(changedIds(result)[0]).toBe(1);
+        expect(changedIds(result)).toHaveLength(2);
         expect((await service.status(GROUP)).state).toBe('valid');
     });
 
@@ -359,16 +440,24 @@ describe('DrawService: taking a dropout out of the draw', () => {
         const { service, users, encryption } = setup([{ id: 1, name: 'Ann' }, { id: 2, name: 'Ben' }, { id: 3, name: 'Cat' }, { id: 4, name: 'Liz' }]);
         draw(users, encryption, [1, 2, 3]);
         const before = chain(users, encryption);
-        expect(await service.withdraw(GROUP, 4, new Set(), transaction)).toBeNull();
+        expect((await service.withdrawProposal(GROUP, 4, new Set())).involved).toBe(false);
+        expect(await service.withdraw(GROUP, 4, null, null, new Set(), transaction)).toBeNull();
         expect(chain(users, encryption)).toEqual(before);
     });
 
-    it('refuses, and leaves the draw alone, when no re-wiring follows the rules', async () => {
+    it('can delete them without changing anyone, leaving their Santa to be fixed by hand', async () => {
         // 1 -> 2 -> 3 -> 1. Dropping 2: 1 -> 3 is family, and the only swap is 1 -> 1.
         const { service, users, encryption } = setup([{ id: 1, name: 'Ann', familyId: 9 }, { id: 2, name: 'Ben' }, { id: 3, name: 'Cat', familyId: 9 }]);
         draw(users, encryption, [1, 2, 3]);
-        const before = users.map(u => ({ ...u }));
-        await expect(service.withdraw(GROUP, 2, new Set(), transaction)).rejects.toThrow('Run the draw again');
-        expect(users).toEqual(before);
+        const proposal = await service.withdrawProposal(GROUP, 2, new Set());
+        expect(proposal.notice).toContain('cannot take over');
+        expect(proposal.plans.map(plan => plan.key)).toEqual(['takeover', 'none']);
+        expect(proposal.plans[0].problems.map(p => p.text)).toEqual(['Ann would give to Cat, in their own family']);
+        expect(proposal.plans[1].problems.map(p => p.text)).toEqual(['Cat would get no gift', 'Ann would still give to Ben, who is deleted']);
+
+        const result = await withdraw(service, users, 2, new Set(), 'none');
+        expect(changedIds(result)).toEqual([]);
+        expect(Object.fromEntries(chain(users, encryption))).toEqual({ 1: -1, 3: 1 });
+        expect((await service.status(GROUP)).state).toBe('invalid');
     });
 });

@@ -54,9 +54,17 @@ export class ParticipantsController {
         return this.participantsService.update(admin, groupId, id, body);
     }
 
+    /** What deleting them would change in the draw, for approval: nothing is changed here. */
+    @Post(':id/delete-preview')
+    @HttpCode(200)
+    deletePreview(@CurrentAdmin() admin: User, @CurrentGroupId() groupId: number, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+        return this.participantsService.deletePreview(admin, groupId, id, body);
+    }
+
+    /** Deletes them; when they are in the draw, the body names the approved change (see delete-preview). */
     @Delete(':id')
-    remove(@CurrentAdmin() admin: User, @CurrentGroupId() groupId: number, @Param('id', ParseIntPipe) id: number) {
-        return this.participantsService.remove(admin, groupId, id);
+    remove(@CurrentAdmin() admin: User, @CurrentGroupId() groupId: number, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+        return this.participantsService.remove(admin, groupId, id, body);
     }
 
     /** The participant's personal link contains their secret code, so every look is logged. */
@@ -106,7 +114,14 @@ export class ParticipantsController {
         return this.participantsService.assignOptions(groupId, id);
     }
 
-    /** Sets who this participant gives to in the existing draw, re-wiring as few others as possible. */
+    /** Every way to make this participant give to someone, for approval: nothing is changed here. */
+    @Post(':id/assign-preview')
+    @HttpCode(200)
+    assignPreview(@CurrentAdmin() admin: User, @CurrentGroupId() groupId: number, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+        return this.participantsService.assignPreview(admin, groupId, id, body);
+    }
+
+    /** Sets who this participant gives to with the change the admin approved (see assign-preview). */
     @Post(':id/assign-recipient')
     @HttpCode(200)
     assignRecipient(@CurrentAdmin() admin: User, @CurrentGroupId() groupId: number, @Param('id', ParseIntPipe) id: number, @Body() body: any) {

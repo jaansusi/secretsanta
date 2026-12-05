@@ -1,10 +1,11 @@
 import { api } from '../lib/api.js';
 import { html, mount, $, on } from '../lib/dom.js';
-import { pageHead, formDialog, confirmDialog, toast, toastWarnings, downloadCsv } from '../lib/ui.js';
+import { pageHead, formDialog, toast, toastWarnings, downloadCsv } from '../lib/ui.js';
 import { dataTable } from '../lib/table.js';
 import { fmtDateTime, relTime } from '../lib/format.js';
 import { navigate, setQuery } from '../lib/router.js';
-import { missionBadge, deleteDrawNote, showWithdrawResult } from './shared.js';
+import { missionBadge } from './shared.js';
+import { deleteParticipantFlow, showDeleteResult } from './draw-changes.js';
 import { profileFields, readProfile } from './participant-form.js';
 import { signupDialog } from './signup-dialog.js';
 
@@ -129,18 +130,10 @@ export async function render(view, { query }) {
     on(view, 'click', '[data-delete]', async (event, button) => {
         const participant = table.findRow(button.dataset.delete);
         if (!participant) return;
-        const ok = await confirmDialog({
-            title: `Delete ${participant.name}?`,
-            message: html`This removes their profile, dossier, photo and audio. ${deleteDrawNote(participant)}`,
-            confirmLabel: 'Delete participant',
-            danger: true,
-        });
-        if (!ok) return;
         try {
-            const result = await api(`/participants/${participant.id}`, { method: 'DELETE' });
-            toast(`Deleted ${participant.name}`);
-            toastWarnings(result.warnings);
-            showWithdrawResult(participant.name, result.draw);
+            const result = await deleteParticipantFlow(participant);
+            if (!result) return;
+            showDeleteResult(participant.name, result);
             table.setRows(table.state.rows.filter(p => p.id !== participant.id));
         } catch (err) {
             toast(err.message, 'error');

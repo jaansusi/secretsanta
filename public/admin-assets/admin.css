@@ -462,3 +462,16 @@ input.inline-add[type=text] { border-style: dashed; }
 .fast-gap { color: var(--bad); font-weight: 600; }
 .path-code { display: block; word-break: break-all; letter-spacing: .12em; background: var(--surface-2); border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; }
 .ua { font-size: 11.5px; color: var(--muted); word-break: break-all; max-width: 320px; }
+
+/* Options for a change to the draw, approved before it is made (draw-changes.js) */
+.plan-head { margin: 4px 0 8px; }
+.plan-choices { display: grid; gap: 10px; }
+.plan-choice { display: block; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; cursor: pointer; background: var(--surface); }
+.plan-choice:hover { border-color: var(--line-strong); }
+.plan-choice:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.plan-choice .plan-title { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.plan-choice .plan-title .grow { flex: 1; }
+.plan-choice > .hint { display: block; margin: 2px 0 0 24px; }
+.plan-choice .plan-changes { margin: 8px 0 0 24px; border: 1px solid var(--line); border-radius: 6px; }
+.plan-choice .plan-changes > li { padding: 6px 10px; }
+.plan-choice .callout { margin: 8px 0 0 24px; }
