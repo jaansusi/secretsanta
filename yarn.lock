@@ -2386,13 +2386,13 @@ expect@30.5.2, expect@^30.0.0:
     jest-mock "30.5.2"
     jest-util "30.5.1"
 
-express-handlebars@^9.0.4:
-  version "9.0.4"
-  resolved "https://registry.yarnpkg.com/express-handlebars/-/express-handlebars-9.0.4.tgz#5e13ff71d01cd800f77691c66dbb3eb9dc1621cd"
-  integrity sha512-nwrDVURdu+6IRy7HYqPCQbVwBlu05sBG6WXNlxWRt5MdDU9ToWe2ruphDX4oIQ4dy/ylFR8m74CPQVG9YeALvQ==
+express-handlebars@^10.0.1:
+  version "10.0.1"
+  resolved "https://registry.yarnpkg.com/express-handlebars/-/express-handlebars-10.0.1.tgz#aa22c7e277ef26e1035321f0577f7a62a122fd22"
+  integrity sha512-7v/Qqi1i1Lp18D9olsT6XIdGhDpPK8bUckLQ9WV9R/E17PA4dUJ9f0cb5n9dn+Wi0JWkkYRZpd4ow9rBxmOm3g==
   dependencies:
-    glob "^14.0.3"
-    graceful-fs "^4.2.11"
+    glob "^15.0.2"
+    graceful-fs "^4.2.12"
     handlebars "^4.7.10"
 
 express@5.3.0:
@@ -2647,7 +2647,7 @@ glob@7.2.0:
     once "^1.3.0"
     path-is-absolute "^1.0.0"
 
-glob@^10.4.1, glob@^13.0.6, glob@^14.0.3, glob@^14.0.4:
+glob@^10.4.1, glob@^13.0.6, glob@^14.0.4:
   version "14.0.7"
   resolved "https://registry.yarnpkg.com/glob/-/glob-14.0.7.tgz#ad4672ab744e8dc0e6479e8bdfb74d04c7b0693e"
   integrity sha512-ob8P0VbyEjcLG2ycNYmzYhZj65kkcN5b7tt5moGhTq3rkXtuU8MB+i0GIzPtLnSHVF2DkK4M+nQRojDvsOGVJw==
@@ -2655,6 +2655,14 @@ glob@^10.4.1, glob@^13.0.6, glob@^14.0.3, glob@^14.0.4:
     minimatch "^11.0.5"
     minipass "^7.1.3"
     path-scurry "^3.0.0"
+
+glob@^15.0.2:
+  version "15.0.3"
+  resolved "https://registry.yarnpkg.com/glob/-/glob-15.0.3.tgz#caf92986b203a5bfe3fc8b71c5534308946ed86f"
+  integrity sha512-jS0UFLp3y/7+mmgtCmiEx/MVMXZFkDZrXXBOKwRD12dDrFCH6LAu0m1Px+irJN2ZMkS6GDpl+SWNNbujFicajg==
+  dependencies:
+    minimatch "^11.0.12"
+    path-scurry "^4.1.0"
 
 globals@^17.14.0:
   version "17.14.0"
@@ -2666,10 +2674,10 @@ gopd@^1.2.0:
   resolved "https://registry.yarnpkg.com/gopd/-/gopd-1.2.0.tgz#89f56b8217bdbc8802bd299df6d7f1081d7e51a1"
   integrity sha512-ZUKRh6/kUFoAiTAtTYPZJ3hw9wNxx+BIBOijnlG9PnrJsCcSjs1wyyD6vJpaYtgnzDrKYRSqf3OO6Rfa93xsRg==
 
-graceful-fs@^4.2.11:
-  version "4.2.11"
-  resolved "https://registry.yarnpkg.com/graceful-fs/-/graceful-fs-4.2.11.tgz#4183e4e8bf08bb6e05bbb2f7d2e0c8f712ca40e3"
-  integrity sha512-RbJ5/jmFcNNCcDV5o9eTnBLJ/HszWV0P73bc+Ff4nS/rJj+YaS6IGyiOL0VoBYX+l1Wrl3k63h/KrH+nhJ0XvQ==
+graceful-fs@^4.2.11, graceful-fs@^4.2.12:
+  version "4.2.12"
+  resolved "https://registry.yarnpkg.com/graceful-fs/-/graceful-fs-4.2.12.tgz#7f6162dee07bc600281cea1b038e5f7cf215a6c2"
+  integrity sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw==
 
 handlebars@^4.7.10:
   version "4.7.10"
@@ -3489,6 +3497,14 @@ minimatch@^10.2.2, minimatch@^10.2.4, minimatch@^10.2.6:
   dependencies:
     brace-expansion "^5.0.8"
 
+minimatch@^11.0.12:
+  version "11.0.12"
+  resolved "https://registry.yarnpkg.com/minimatch/-/minimatch-11.0.12.tgz#39457022d518aa122861b4506288d7b26ea63eaa"
+  integrity sha512-dGyog28vhmnAFXZovYZ1g2HRZoWBXiVSkNSttBGkPU/1u33JN7ZX/iY+xsXbrDcTkkFfeG9kLrJ89IuHZvoxRg==
+  dependencies:
+    "@isaacs/nonrecursive-glob-match" "^1.1.0"
+    brace-expansion "^5.0.12"
+
 minimatch@^11.0.5:
   version "11.0.10"
   resolved "https://registry.yarnpkg.com/minimatch/-/minimatch-11.0.10.tgz#082ab490cc2f93849ecd04eed8175060fdd7c5c8"
@@ -3789,6 +3805,11 @@ path-scurry@^3.0.0:
   dependencies:
     lru-cache "^11.0.0"
     minipass "^7.1.2"
+
+path-scurry@^4.1.0:
+  version "4.1.1"
+  resolved "https://registry.yarnpkg.com/path-scurry/-/path-scurry-4.1.1.tgz#6c7c9aaa707d4b15183a6cf4acd0f4035dd146f7"
+  integrity sha512-OUNyapo6VSWqXnt5z4+jhcd6/f8wYPXsxSPPkZXCI6fNHj+2AQk4wmc1KzDMVTKdSMNFjUbTOQGam3WNMIQ+LQ==
 
 path-to-regexp@8.4.2, path-to-regexp@^8.0.0:
   version "8.4.2"
